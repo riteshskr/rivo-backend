@@ -1137,7 +1137,7 @@ async def request_complete_ride(ride_id: int, payload: CompleteRideRequest):
     # इसके नीचे वाला पुराना OTP बनाने वाला कोड जैसा है वैसा ही रहने दो
     import random
     otp = f"{random.randint(100000, 999999)}"
-    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
     requested_at = datetime.now(timezone.utc).isoformat()
 
     supabase.table("rides").update({
@@ -1167,16 +1167,7 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
 
     if str(ride.get("complete_otp") or "").strip() != str(payload.otp).strip():
         raise HTTPException(400, "Galat OTP")
-    try:
-        exp = datetime.fromisoformat(str(ride.get("complete_otp_expires")).replace('Z', '+00:00'))
-        if exp.tzinfo is None:
-            exp = exp.replace(tzinfo=timezone.utc)
-        if datetime.now(timezone.utc) > exp:
-            raise HTTPException(400, "OTP Expire ho gaya, phir se Complete dabao")
-    except HTTPException:
-        raise
-    except:
-        pass
+    
 
     # ✅ Billing Time = Driver ne pehli baar Complete dabaya tha
     # Rider ke OTP batane me der kare to Driver ko nuksan nahi hoga
