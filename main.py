@@ -1884,7 +1884,7 @@ def get_active_ride(driver_id: str):
     if res.data:
         enriched = [enrich_ride_with_driver(r) for r in res.data]
         for r in enriched:
-            for r in enriched:
+           
             if r.get("status") == "complete_pending":
                 return {"active": True, "rides": enriched, "ride": r}
             if r.get("status") == "rider_accepted":
