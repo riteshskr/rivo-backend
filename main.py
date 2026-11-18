@@ -919,7 +919,7 @@ async def driver_make_offer(ride_id: int, payload: DriverOfferRequest):
     ride = r_res.data[0]
     if ride.get("status")!= "pending":
         raise HTTPException(400, "Direct Ride है - Offer नहीं, Direct Accept करो")
-    busy = supabase.table("rides").select("id").eq("driver_id", payload.driver_id).in_("status", ["accepted","started","arrived","rider_accepted"]).limit(1).execute()
+    busy = supabase.table("rides").select("id").eq("driver_id", payload.driver_id).in_("status", ["accepted","started","arrived","rider_accepted","complete_pending"]).limit(1).execute()
     if busy.data:
         same = supabase.table("rides").select("id").eq("id", ride_id).eq("driver_id", payload.driver_id).execute()
         if not same.data:
@@ -951,7 +951,7 @@ async def rider_accept_offer(ride_id: int, payload: AcceptOfferRequest):
     if not d_res.data:
         raise HTTPException(404, "Driver not found")
     driver = d_res.data[0]
-    busy = supabase.table("rides").select("id").eq("driver_id", driver["id"]).in_("status", ["accepted","started","arrived","rider_accepted"]).limit(1).execute()
+    busy = supabase.table("rides").select("id").eq("driver_id", driver["id"]).in_("status", ["accepted","started","arrived","rider_accepted","complete_pending"]).limit(1).execute()
     if busy.data:
         raise HTTPException(409, "Driver दूसरी Ride पर है, दूसरा Offer चुनो")
     updated = supabase.table("rides").update({
@@ -1880,10 +1880,13 @@ async def verify_ride_otp(ride_id: int, payload: OtpVerifyRequest):
 
 @app.get("/drivers/{driver_id}/active-ride")
 def get_active_ride(driver_id: str):
-    res = supabase.table("rides").select("*").eq("driver_id", driver_id).in_("status", ["accepted", "started", "arrived", "rider_accepted"]).order("id", desc=True).limit(10).execute()
+    res = supabase.table("rides").select("*").eq("driver_id", driver_id).in_("status", ["accepted", "started", "arrived", "rider_accepted","complete_pending"]).order("id", desc=True).limit(10).execute()
     if res.data:
         enriched = [enrich_ride_with_driver(r) for r in res.data]
         for r in enriched:
+            for r in enriched:
+            if r.get("status") == "complete_pending":
+                return {"active": True, "rides": enriched, "ride": r}
             if r.get("status") == "rider_accepted":
                 return {"active": True, "rides": enriched, "ride": r, "need_final_confirm": True}
         return {"active": True, "rides": enriched, "ride": enriched[0]}
