@@ -1126,7 +1126,15 @@ async def request_complete_ride(ride_id: int, payload: CompleteRideRequest):
     ride = res.data[0]
     if ride.get("status") not in ["accepted", "started", "arrived", "complete_pending"]:
         raise HTTPException(400, "Ride complete karne layak nahi hai")
+# ✅✅✅ यही मेन फिक्स है - टेबल वाला OTP ही रहेगा ✅✅✅
+    # अगर राइड पहले से complete_pending है, तो टेबल में जो OTP है
+    # वही वापस भेज दो, नया OTP मत बनाओ
+    if ride.get("status") == "complete_pending" and ride.get("complete_otp"):
+        print(f"TABLE WALA OTP HI BHEJA: {ride.get('complete_otp')}")
+        send_complete_otp_to_rider(ride, str(ride.get("complete_otp")))
+        return {"success": True, "message": "OTP Rider ko bhej diya"}
 
+    # इसके नीचे वाला पुराना OTP बनाने वाला कोड जैसा है वैसा ही रहने दो
     import random
     otp = f"{random.randint(100000, 999999)}"
     expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
