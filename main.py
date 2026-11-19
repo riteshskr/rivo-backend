@@ -1165,42 +1165,50 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
         raise HTTPException(404, "Ride nahi mili")
     ride = res.data[0]
 
-    if str(ride.get("complete_otp") or "").strip() != str(payload.otp).strip():
+    # --- OTP CHECK - SIRF TABLE WALA OTP, NO EXPIRY ---
+    db_otp = str(ride.get("complete_otp") or "").strip()
+    user_otp = str(payload.otp or "").strip()
+    print(f"CHECK Ride={ride_id} DB_COMPLETE_OTP={db_otp} USER_BHEJA_OTP={user_otp}")
+    if db_otp == "" or user_otp != db_otp:
         raise HTTPException(400, "Galat OTP")
-    
 
-    # ✅ Billing Time = Driver ne pehli baar Complete dabaya tha
-    # Rider ke OTP batane me der kare to Driver ko nuksan nahi hoga
-    start_dt = datetime.fromisoformat(str(ride.get("scheduled_time") or ride.get("created_at")).replace('Z', '+00:00'))
-    if start_dt.tzinfo is None:
-        start_dt = start_dt.replace(tzinfo=timezone.utc)
-    complete_dt = datetime.fromisoformat(str(ride.get("complete_requested_at") or datetime.now(timezone.utc).isoformat()).replace('Z', '+00:00'))
-    if complete_dt.tzinfo is None:
-        complete_dt = complete_dt.replace(tzinfo=timezone.utc)
+    # --- SAFE DATE PARSE HELPER - None ho to crash nahi hoga ---
+    def safe_parse(v):
+        if v is None or str(v) in ["", "None", "null"]:
+            return None
+        try:
+            d = datetime.fromisoformat(str(v).replace('Z', '+00:00'))
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=timezone.utc)
+            return d
+        except Exception:
+            return None
+
+    start_dt = safe_parse(ride.get("scheduled_time") or ride.get("created_at")) or datetime.now(timezone.utc)
+    complete_dt = safe_parse(ride.get("complete_requested_at")) or datetime.now(timezone.utc)
 
     s_date = start_dt.date()
-    # Planned End — multi-day me end_date, single-day me start hi
-    planned_raw = ride.get("end_date") or ride.get("scheduled_time")
-    planned_dt = datetime.fromisoformat(str(planned_raw).replace('Z', '+00:00'))
-    if planned_dt.tzinfo is None:
-        planned_dt = planned_dt.replace(tzinfo=timezone.utc)
-    planned_date = planned_dt.date()
     completed_date = complete_dt.date()
 
-    # ✅ Days = Max(End Date, Complete Date)
+    # Planned End — multi-day me end_date, single-day me start hi
+    planned_raw = ride.get("end_date") or ride.get("scheduled_time")
+    planned_dt = safe_parse(planned_raw)
+    planned_date = planned_dt.date() if planned_dt else s_date
+
+    # Days = Max(End Date, Complete Date)
     billing_end_date = max(planned_date, completed_date)
     billing_days = (billing_end_date - s_date).days + 1
     if billing_days < 1:
         billing_days = 1
 
-    # ✅ Nights = Start Date se Complete Button wali Date tak
+    # Nights = Start Date se Complete Button wali Date tak
     nights_stayed = (completed_date - s_date).days
     if nights_stayed < 0:
         nights_stayed = 0
 
     final_km = float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or ride.get("distance") or 0)
 
-    # ✅ Single-day — purana fare hi rahega, kuch change nahi
+    # Single-day — purana fare hi rahega
     if not ride.get("is_multi_day"):
         final_fare = float(ride.get("fare") or 0)
         billable_km = final_km
@@ -1215,7 +1223,7 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
             "complete_otp": None,
         }
     else:
-        # ✅ Multi-day — vehicles table wale rates se
+        # Multi-day — vehicles table wale rates se
         per_km = float(ride.get("per_km_used") or 20)
         min_km = float(ride.get("min_km_used") or 250)
         night_rate = float(ride.get("night_charge_per_night") or 500)
