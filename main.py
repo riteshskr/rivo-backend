@@ -1126,6 +1126,8 @@ async def request_complete_ride(ride_id: int, payload: CompleteRideRequest):
     ride = res.data[0]
     if ride.get("status") not in ["accepted", "started", "arrived", "complete_pending"]:
         raise HTTPException(400, "Ride complete karne layak nahi hai")
+    if get_require_complete_otp(ride.get("vehicle_type") or "") == False:
+         raise HTTPException(409, "DIRECT_COMPLETE_REQUIRED")
 # ✅✅✅ यही मेन फिक्स है - टेबल वाला OTP ही रहेगा ✅✅✅
     # अगर राइड पहले से complete_pending है, तो टेबल में जो OTP है
     # वही वापस भेज दो, नया OTP मत बनाओ
@@ -1253,6 +1255,137 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
             await notify_rider_ride_update(ride_id, ride_final, ws_type="completed")
     except Exception as e:
         print(f"verify-complete broadcast error {ride_id}: {e}")
+
+    background_tasks.add_task(archive_and_delete_ride, ride_id)
+    return {"success": True, "total_km_driven": final_km, "billable_km": billable_km, "total_days": billing_days if ride.get("is_multi_day") else 1, "total_nights": nights_stayed if ride.get("is_multi_day") else 0, "final_fare": final_fare}
+
+# ✅ NEW: Vehicle wise Complete OTP rule — Default TRUE (OTP माँगो)
+_vehicle_otp_cache = {}
+_vehicle_otp_cache_time = 0
+
+def get_require_complete_otp(vehicle_type: str) -> bool:
+    global _vehicle_otp_cache, _vehicle_otp_cache_time
+    try:
+        # 5 मिनट cache — हर ride पर DB मत मारो
+        now = time.time()
+        if now - _vehicle_otp_cache_time > 300:
+            _vehicle_otp_cache = {}
+            _vehicle_otp_cache_time = now
+
+        v_type = (vehicle_type or "").lower().strip()
+        if not v_type:
+            return True
+        if v_type in _vehicle_otp_cache:
+            return _vehicle_otp_cache[v_type]
+
+        res = supabase.table("vehicles").select("require_complete_otp").ilike("name", v_type).limit(1).execute()
+        if res.data:
+            val = res.data[0].get("require_complete_otp")
+            # null / True = OTP चाहिए, सिर्फ False = Direct
+            need_otp = True if val is None else bool(val)
+        else:
+            need_otp = True
+
+        _vehicle_otp_cache[v_type] = need_otp
+        return need_otp
+    except Exception as e:
+        print(f"require_complete_otp fetch error: {e}")
+        return True
+
+# ✅ NEW: Direct Complete — सिर्फ require_complete_otp = false वाली vehicle के लिए
+@app.put("/rides/{ride_id}/complete-direct")
+async def complete_direct_ride(ride_id: int, payload: CompleteRideRequest, background_tasks: BackgroundTasks):
+    res = supabase.table("rides").select("*").eq("id", ride_id).execute()
+    if not res.data:
+        raise HTTPException(404, "Ride nahi mili")
+    ride = res.data[0]
+
+    if ride.get("status") not in ["accepted", "started", "arrived", "complete_pending"]:
+        raise HTTPException(400, "Ride complete karne layak nahi hai")
+
+    # 🔒 SECURITY CHECK — Backend ही decide करेगा
+    # Driver App से आई value पर भरोसा मत करो
+    need_otp = get_require_complete_otp(ride.get("vehicle_type") or "")
+    if need_otp:
+        # OTP वाली ride गलती से भी Direct Complete नहीं होगी
+        raise HTTPException(409, "OTP required")
+
+    # --- नीचे का billing logic verify-complete-otp वाला ही है ---
+    def safe_parse(v):
+        if v is None or str(v) in ["", "None", "null"]:
+            return None
+        try:
+            d = datetime.fromisoformat(str(v).replace('Z', '+00:00'))
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=timezone.utc)
+            return d
+        except Exception:
+            return None
+
+    start_dt = safe_parse(ride.get("scheduled_time") or ride.get("created_at")) or datetime.now(timezone.utc)
+    complete_dt = safe_parse(ride.get("complete_requested_at")) or datetime.now(timezone.utc)
+
+    s_date = start_dt.date()
+    completed_date = complete_dt.date()
+
+    planned_raw = ride.get("end_date") or ride.get("scheduled_time")
+    planned_dt = safe_parse(planned_raw)
+    planned_date = planned_dt.date() if planned_dt else s_date
+
+    billing_end_date = max(planned_date, completed_date)
+    billing_days = (billing_end_date - s_date).days + 1
+    if billing_days < 1:
+        billing_days = 1
+
+    nights_stayed = (completed_date - s_date).days
+    if nights_stayed < 0:
+        nights_stayed = 0
+
+    final_km = float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or ride.get("distance") or 0)
+
+    if not ride.get("is_multi_day"):
+        final_fare = float(ride.get("fare") or 0)
+        billable_km = final_km
+        update_data = {
+            "status": "completed",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "passenger_status": "dropped",
+            "total_km_driven": final_km,
+            "billable_km": billable_km,
+            "total_days": 1,
+            "total_nights": 0,
+            "complete_otp": None,
+        }
+    else:
+        per_km = float(ride.get("per_km_used") or 20)
+        min_km = float(ride.get("min_km_used") or 250)
+        night_rate = float(ride.get("night_charge_per_night") or 500)
+        billable_km = max(final_km, min_km * billing_days)
+        final_fare = round(billable_km * per_km + nights_stayed * night_rate, 2)
+        update_data = {
+            "status": "completed",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "passenger_status": "dropped",
+            "total_km_driven": final_km,
+            "billable_km": billable_km,
+            "total_days": billing_days,
+            "total_nights": nights_stayed,
+            "fare": final_fare,
+            "total_fare": final_fare,
+            "billing_end_date": billing_end_date.isoformat(),
+            "actual_end_date": complete_dt.isoformat(),
+            "complete_otp": None,
+        }
+
+    supabase.table("rides").update(update_data).eq("id", ride_id).execute()
+
+    try:
+        ride_res = supabase.table("rides").select("*").eq("id", ride_id).execute()
+        if ride_res.data:
+            ride_final = enrich_ride_with_driver(ride_res.data[0])
+            await notify_rider_ride_update(ride_id, ride_final, ws_type="completed")
+    except Exception as e:
+        print(f"complete-direct broadcast error {ride_id}: {e}")
 
     background_tasks.add_task(archive_and_delete_ride, ride_id)
     return {"success": True, "total_km_driven": final_km, "billable_km": billable_km, "total_days": billing_days if ride.get("is_multi_day") else 1, "total_nights": nights_stayed if ride.get("is_multi_day") else 0, "final_fare": final_fare}
