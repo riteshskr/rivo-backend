@@ -444,6 +444,9 @@ class RideCreateRequest(BaseModel):
     rider_phone: Optional[str] = None
     rider_id: Optional[str] = None
     device_id: Optional[str] = None
+    parcel_photo_url: Optional[str] = None
+    parcel_photo: Optional[str] = None
+    drop_phone: Optional[str] = None
     country: Optional[str] = None
     country_code: Optional[str] = None
     is_multi_day: Optional[bool] = False
@@ -1835,6 +1838,12 @@ def create_ride(payload: RideCreateRequest, background_tasks: BackgroundTasks, u
         "fcm_token": payload.fcm_token or payload.rider_fcm_token,
         "rider_fcm_token": payload.rider_fcm_token or payload.fcm_token,
         "is_multi_day": is_multi,
+        "parcel_photo_url": payload.parcel_photo_url or payload.parcel_photo,
+        "parcel_photo": payload.parcel_photo or payload.parcel_photo_url,
+        "rider_id": payload.rider_id,
+        "device_id": payload.device_id,
+        "drop_phone": payload.drop_phone,
+
         "end_date": payload.end_date if is_multi else None,
         "total_days": int(payload.total_days or 1) if is_multi else 1,
         "total_nights": int(payload.total_nights or 0) if is_multi else 0,
