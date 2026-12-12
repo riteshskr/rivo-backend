@@ -1121,6 +1121,30 @@ class VerifyCompleteOtpRequest(BaseModel):
     actual_distance: Optional[float] = 0
 
 # 1. Driver Complete dabayega — Ride COMPLETE NAHI hogi, sirf OTP jayega
+@app.put("/rides/{ride_id}/update-km")
+async def update_km_live(ride_id: int, data: dict):
+    km = float(data.get("actual_km") or data.get("total_km_driven") or data.get("actual_distance") or 0)
+    # ✅ Completed / Cancelled राइड पर KM मत बदलो
+    r_res = supabase.table("rides").select("id,status").eq("id", ride_id).execute()
+    if not r_res.data:
+        raise HTTPException(404, "Ride nahi mili")
+    if r_res.data[0].get("status") not in ["accepted", "started", "arrived", "complete_pending"]:
+        return {"ok": False, "message": "Ride active nahi hai"}
+    supabase.table("rides").update({
+        "total_km_driven": km,
+        "actual_distance": km,
+        "actual_km": km,
+    }).eq("id", ride_id).execute()
+    # ✅ Rider को Live KM भेजो
+    try:
+        await manager.broadcast(ride_id, {"type": "km_updated", "ride_id": ride_id, "actual_km": km})
+    except:
+        pass
+    return {"ok": True, "actual_km": km}
+
+
+
+
 @app.put("/rides/{ride_id}/request-complete")
 async def request_complete_ride(ride_id: int, payload: CompleteRideRequest):
     res = supabase.table("rides").select("*").eq("id", ride_id).execute()
