@@ -1145,16 +1145,20 @@ async def request_complete_ride(ride_id: int, payload: CompleteRideRequest):
     expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
     requested_at = datetime.now(timezone.utc).isoformat()
 
+    _km = float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or 0)
     supabase.table("rides").update({
-        "status": "complete_pending",
-        "complete_otp": otp,
-        "complete_otp_expires": expires,
-        "complete_requested_at": requested_at,
-        # Driver ne jo Km bheja usko save rakho, final bill verify par banega
-        "total_km_driven": float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or 0),
+      "status": "complete_pending",
+      "complete_otp": otp,
+      "complete_otp_expires": expires,
+      "complete_requested_at": requested_at,
+      # Driver ne jo Km bheja usko save rakho, final bill verify par banega
+      "total_km_driven": _km,
+      "actual_distance": _km,
+      "actual_km": _km,
     }).eq("id", ride_id).execute()
-
     send_complete_otp_to_rider(ride, otp)
+
+
     # Rider ki screen ko bhi batao — OTP aaya hai
     try:
         await manager.broadcast(ride_id, {"type": "complete_otp_sent", "ride_id": ride_id, "status": "complete_pending"})
@@ -1222,6 +1226,8 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "passenger_status": "dropped",
             "total_km_driven": final_km,
+            "actual_distance": final_km,
+            "actual_km": final_km,
             "billable_km": billable_km,
             "total_days": 1,
             "total_nights": 0,
@@ -1238,15 +1244,17 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
             "status": "completed",
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "passenger_status": "dropped",
-            "total_km_driven": final_km,
-            "billable_km": billable_km,
-            "total_days": billing_days,
-            "total_nights": nights_stayed,
-            "fare": final_fare,
-            "total_fare": final_fare,
-            "billing_end_date": billing_end_date.isoformat(),
-            "actual_end_date": complete_dt.isoformat(),
-            "complete_otp": None,
+           "total_km_driven": final_km,
+           "actual_distance": final_km,
+           "actual_km": final_km,
+           "billable_km": billable_km,
+           "total_days": billing_days,
+           "total_nights": nights_stayed,
+           "fare": final_fare,
+           "total_fare": final_fare,
+           "billing_end_date": billing_end_date.isoformat(),
+           "actual_end_date": complete_dt.isoformat(),
+           "complete_otp": None,
         }
 
     supabase.table("rides").update(update_data).eq("id", ride_id).execute()
@@ -1354,6 +1362,8 @@ async def complete_direct_ride(ride_id: int, payload: CompleteRideRequest, backg
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "passenger_status": "dropped",
             "total_km_driven": final_km,
+            "actual_distance": final_km,
+            "actual_km": final_km,
             "billable_km": billable_km,
             "total_days": 1,
             "total_nights": 0,
@@ -1371,6 +1381,8 @@ async def complete_direct_ride(ride_id: int, payload: CompleteRideRequest, backg
             "passenger_status": "dropped",
             "total_km_driven": final_km,
             "billable_km": billable_km,
+            "actual_distance": final_km,
+            "actual_km": final_km,
             "total_days": billing_days,
             "total_nights": nights_stayed,
             "fare": final_fare,
