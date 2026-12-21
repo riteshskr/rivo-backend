@@ -31,8 +31,8 @@ supabase: Client = create_client(
     SUPABASE_URL, 
     SUPABASE_KEY,
     options=ClientOptions(  # 🔥 ClientOptions का इस्तेमाल करें
-    postgrest_client_timeout=10,  # 10 सेकंड में टाइमआउट
-    storage_client_timeout=10,
+    postgrest_client_timeout=30,  # 10 सेकंड में टाइमआउट
+    storage_client_timeout=30,
  )
 )
 
@@ -385,7 +385,9 @@ def send_fcm_global(ride_data: dict, vehicle_type: str = ""):
             title = f"POOL {vehicle_type}!{seats_info}"
         else:
             title = f"RIDE {vehicle_type}!"
-        body = f"[{trip.upper()}{seats_info}] {ride_data.get('pickup_address','')[:40]} -> {ride_data.get('drop_address','')[:25]} | ₹{ride_data.get('fare','')}"
+        cur = ride_data.get('currency') or ride_data.get('currency_symbol') or '₹'
+        body = f"[{trip.upper()}{seats_info}] {ride_data.get('pickup_address','')[:40]} -> {ride_data.get('drop_address','')[:25]} | {cur}{ride_data.get('fare','')}"
+
 
         android_notif = messaging.AndroidNotification(
             channel_id='ride_channel_v6_final',
@@ -442,6 +444,18 @@ class RideCreateRequest(BaseModel):
     rider_phone: Optional[str] = None
     rider_id: Optional[str] = None
     device_id: Optional[str] = None
+    parcel_photo_url: Optional[str] = None
+    parcel_photo: Optional[str] = None
+    drop_phone: Optional[str] = None
+    country: Optional[str] = None
+    country_code: Optional[str] = None
+    is_multi_day: Optional[bool] = False
+    end_date: Optional[str] = None
+    total_days: Optional[int] = 1
+    total_nights: Optional[int] = 0
+    per_km_used: Optional[float] = None
+    min_km_used: Optional[float] = None
+    night_charge_per_night: Optional[float] = None  
 
 class DriverLoginRequest(BaseModel):
     driver_id: Optional[str]=None
@@ -585,6 +599,93 @@ def send_driver_call_fcm(driver_id: str, rider_name: str, rider_user_id: str, ri
         return False
 
 
+# 🔥 NEW HELPER: Rider ko WS + FCM dono bhejo - WebSocket-only ka asli fix
+async def notify_rider_ride_update(ride_id: int, ride_final: dict, ws_type: str = "ride_accepted"):
+    # 1. WebSocket - Rider ki khuli hui screen ko turant update karo (1-2 sec)
+    try:
+        await manager.broadcast(ride_id, {
+            "type": ws_type,
+            "status": ride_final.get("status", "accepted"),
+            "ride_id": ride_id,
+            "ride": ride_final,
+            "data": ride_final,
+        })
+        print(f"✅ WS {ws_type} sent to rider for ride {ride_id}")
+    except Exception as e:
+        print(f"WS rider notify error {ride_id}: {e}")
+    # 2. FCM - Agar app background me hai ya WS tut gaya to bhi pata chale
+    try:
+        if not firebase_admin._apps:
+            return
+        rider_token = ride_final.get("fcm_token") or ride_final.get("rider_fcm_token")
+        # Token ride me na ho to users table se lo
+        if not rider_token and ride_final.get("user_id"):
+            try:
+                u_res = supabase.table("users").select("fcm_token").eq("device_id", str(ride_final.get("user_id"))).limit(1).execute()
+                if u_res.data and u_res.data[0].get("fcm_token"):
+                    rider_token = u_res.data[0].get("fcm_token")
+            except:
+                pass
+        if not rider_token:
+            print(f"No FCM token for rider ride {ride_id}")
+            return
+        # Data-only FCM - taaki Flutter ka onMessage isko pakad sake
+        msg = messaging.Message(
+            token=rider_token,
+            data={
+                "type": ws_type,
+                "ride_id": str(ride_id),
+                "status": str(ride_final.get("status", "accepted")),
+                "driver_name": str(ride_final.get("driver_name") or ""),
+                "driver_phone": str(ride_final.get("driver_phone") or ""),
+                "vehicle_number": str(ride_final.get("vehicle_number") or ""),
+                "fare": str(ride_final.get("fare") or ""),
+                "otp": str(ride_final.get("otp") or ""),
+                "ride_json": json.dumps(ride_final, default=str),
+            },
+            android=messaging.AndroidConfig(priority="high"),
+        )
+        messaging.send(msg)
+        print(f"✅ FCM {ws_type} sent to rider ride {ride_id}")
+    except Exception as e:
+        print(f"FCM rider notify error {ride_id}: {e}")
+
+
+def send_complete_otp_to_rider(ride: dict, otp: str):
+    try:
+        if not firebase_admin._apps:
+            return False
+        rider_token = ride.get("fcm_token") or ride.get("rider_fcm_token")
+        if not rider_token and ride.get("user_id"):
+            try:
+                u_res = supabase.table("users").select("fcm_token").eq("device_id", str(ride.get("user_id"))).limit(1).execute()
+                if u_res.data and u_res.data[0].get("fcm_token"):
+                    rider_token = u_res.data[0].get("fcm_token")
+            except:
+                pass
+        if not rider_token:
+            print(f"No FCM token for complete OTP ride {ride.get('id')}")
+            return False
+        msg = messaging.Message(
+            token=rider_token,
+            notification=messaging.Notification(
+                title="Complete OTP",
+                body=f"Ride Complete karne ke liye OTP: {otp}"
+            ),
+            data={
+                "type": "complete_otp",
+                "ride_id": str(ride.get("id")),
+                "otp": str(otp),
+                "complete_otp": str(otp),
+            },
+            android=messaging.AndroidConfig(priority="high"),
+        )
+        messaging.send(msg)
+        print(f"✅ Complete OTP sent ride {ride.get('id')}")
+        return True
+    except Exception as e:
+        print(f"Complete OTP FCM error {e}")
+        return False
 
 def archive_and_delete_ride(ride_id: int):
     try:
@@ -821,7 +922,7 @@ async def driver_make_offer(ride_id: int, payload: DriverOfferRequest):
     ride = r_res.data[0]
     if ride.get("status")!= "pending":
         raise HTTPException(400, "Direct Ride है - Offer नहीं, Direct Accept करो")
-    busy = supabase.table("rides").select("id").eq("driver_id", payload.driver_id).in_("status", ["accepted","started","arrived","rider_accepted"]).limit(1).execute()
+    busy = supabase.table("rides").select("id").eq("driver_id", payload.driver_id).in_("status", ["accepted","started","arrived","rider_accepted","complete_pending"]).limit(1).execute()
     if busy.data:
         same = supabase.table("rides").select("id").eq("id", ride_id).eq("driver_id", payload.driver_id).execute()
         if not same.data:
@@ -853,7 +954,7 @@ async def rider_accept_offer(ride_id: int, payload: AcceptOfferRequest):
     if not d_res.data:
         raise HTTPException(404, "Driver not found")
     driver = d_res.data[0]
-    busy = supabase.table("rides").select("id").eq("driver_id", driver["id"]).in_("status", ["accepted","started","arrived","rider_accepted"]).limit(1).execute()
+    busy = supabase.table("rides").select("id").eq("driver_id", driver["id"]).in_("status", ["accepted","started","arrived","rider_accepted","complete_pending"]).limit(1).execute()
     if busy.data:
         raise HTTPException(409, "Driver दूसरी Ride पर है, दूसरा Offer चुनो")
     updated = supabase.table("rides").update({
@@ -892,6 +993,7 @@ async def rider_accept_offer(ride_id: int, payload: AcceptOfferRequest):
             messaging.send(msg)
     except Exception as e:
         print(f"FCM offer accept error {e}")
+    await notify_rider_ride_update(ride_id, ride_data, ws_type="rider_accepted")
     await manager.broadcast_ride_taken(ride_id)
     return {"success": True, "ride": ride_data, "message": "Driver confirmation का इंतजार है (2 min)"}
 
@@ -958,19 +1060,21 @@ async def driver_final_accept(ride_id: int, driver_id: str = Query(...)):
     try:
         supabase.table("driver_offers").delete().eq("ride_id", ride_id).execute()
     except Exception as e:
-        print(f"delete offers error {e}")
+       print(f"delete offers error {e}")
     # 6. सब Drivers को बताओ Ride ले ली गई
     await manager.broadcast_ride_taken(ride_id)
     # 7. Final Ride Return करो - OTP Screen के लिए
     ride_final = enrich_ride_with_driver(updated.data[0])
+    # 🔥 FIX: Rider ko WS + FCM bhejo - ab Rider ko "Driver mil gaya" dikhega
+    await notify_rider_ride_update(ride_id, ride_final, ws_type="ride_accepted")
     print(f"✅ Driver {driver_id} Final Accepted Ride {ride_id} -> {ride_final.get('status')}")
     # Flutter App दोनों format समझ ले इसलिए 3 key में भेज रहा हूँ
     return {
-        "success": True, 
-        "ride": ride_final,
-        "data": ride_final,  # Backup
-        "status": "accepted",
-        "message": "Ride Accepted - OTP Screen पर जाओ"
+       "success": True,
+       "ride": ride_final,
+       "data": ride_final,
+       "status": "accepted",
+       "message": "Ride Accepted - OTP Screen पर जाओ"
     }
 
 
@@ -1010,34 +1114,348 @@ class CompleteRideRequest(BaseModel):
     actual_km: Optional[float] = 0
     actual_distance: Optional[float] = 0
 
-@app.put("/rides/{ride_id}/complete")
-def complete_ride(ride_id: int, payload: CompleteRideRequest, background_tasks: BackgroundTasks):
+class VerifyCompleteOtpRequest(BaseModel):
+    otp: str
+    total_km_driven: Optional[float] = 0
+    actual_km: Optional[float] = 0
+    actual_distance: Optional[float] = 0
+
+# 1. Driver Complete dabayega — Ride COMPLETE NAHI hogi, sirf OTP jayega
+@app.put("/rides/{ride_id}/update-km")
+async def update_km_live(ride_id: int, data: dict):
+    km = float(data.get("actual_km") or data.get("total_km_driven") or data.get("actual_distance") or 0)
+    # ✅ Completed / Cancelled राइड पर KM मत बदलो
+    r_res = supabase.table("rides").select("id,status").eq("id", ride_id).execute()
+    if not r_res.data:
+        raise HTTPException(404, "Ride nahi mili")
+    if r_res.data[0].get("status") not in ["accepted", "started", "arrived", "complete_pending"]:
+        return {"ok": False, "message": "Ride active nahi hai"}
+    supabase.table("rides").update({
+        "total_km_driven": km,
+        "actual_distance": km,
+        "actual_km": km,
+    }).eq("id", ride_id).execute()
+    # ✅ Rider को Live KM भेजो
     try:
-        final_km = payload.total_km_driven or payload.actual_km or payload.actual_distance or 0
+        await manager.broadcast(ride_id, {"type": "km_updated", "ride_id": ride_id, "actual_km": km})
+    except:
+        pass
+    return {"ok": True, "actual_km": km}
+
+
+
+
+@app.put("/rides/{ride_id}/request-complete")
+async def request_complete_ride(ride_id: int, payload: CompleteRideRequest):
+    res = supabase.table("rides").select("*").eq("id", ride_id).execute()
+    if not res.data:
+        raise HTTPException(404, "Ride nahi mili")
+    ride = res.data[0]
+    if ride.get("status") not in ["accepted", "started", "arrived", "complete_pending"]:
+        raise HTTPException(400, "Ride complete karne layak nahi hai")
+    if get_require_complete_otp(ride.get("vehicle_type") or "") == False:
+         raise HTTPException(409, "DIRECT_COMPLETE_REQUIRED")
+# ✅✅✅ यही मेन फिक्स है - टेबल वाला OTP ही रहेगा ✅✅✅
+    # अगर राइड पहले से complete_pending है, तो टेबल में जो OTP है
+    # वही वापस भेज दो, नया OTP मत बनाओ
+    if ride.get("status") == "complete_pending" and ride.get("complete_otp"):
+        print(f"TABLE WALA OTP HI BHEJA: {ride.get('complete_otp')}")
+        send_complete_otp_to_rider(ride, str(ride.get("complete_otp")))
+        return {"success": True, "message": "OTP Rider ko bhej diya"}
+
+    # इसके नीचे वाला पुराना OTP बनाने वाला कोड जैसा है वैसा ही रहने दो
+    import random
+    otp = f"{random.randint(100000, 999999)}"
+    expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+    requested_at = datetime.now(timezone.utc).isoformat()
+
+    _km = float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or 0)
+    supabase.table("rides").update({
+      "status": "complete_pending",
+      "complete_otp": otp,
+      "complete_otp_expires": expires,
+      "complete_requested_at": requested_at,
+      # Driver ne jo Km bheja usko save rakho, final bill verify par banega
+      "total_km_driven": _km,
+      "actual_distance": _km,
+      "actual_km": _km,
+    }).eq("id", ride_id).execute()
+    send_complete_otp_to_rider(ride, otp)
+
+
+    # Rider ki screen ko bhi batao — OTP aaya hai
+    try:
+        await manager.broadcast(ride_id, {"type": "complete_otp_sent", "ride_id": ride_id, "status": "complete_pending"})
+    except:
+        pass
+    return {"success": True, "message": "OTP Rider ko bhej diya"}
+
+# 2. Driver Rider wala OTP dalega — tabhi Final Complete + Final Bill
+@app.put("/rides/{ride_id}/verify-complete-otp")
+async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, background_tasks: BackgroundTasks):
+    res = supabase.table("rides").select("*").eq("id", ride_id).execute()
+    if not res.data:
+        raise HTTPException(404, "Ride nahi mili")
+    ride = res.data[0]
+
+    # --- OTP CHECK - SIRF TABLE WALA OTP, NO EXPIRY ---
+    db_otp = str(ride.get("complete_otp") or "").strip()
+    user_otp = str(payload.otp or "").strip()
+    print(f"CHECK Ride={ride_id} DB_COMPLETE_OTP={db_otp} USER_BHEJA_OTP={user_otp}")
+    if db_otp == "" or user_otp != db_otp:
+        raise HTTPException(400, "Galat OTP")
+
+    # --- SAFE DATE PARSE HELPER - None ho to crash nahi hoga ---
+    def safe_parse(v):
+        if v is None or str(v) in ["", "None", "null"]:
+            return None
+        try:
+            d = datetime.fromisoformat(str(v).replace('Z', '+00:00'))
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=timezone.utc)
+            return d
+        except Exception:
+            return None
+
+    start_dt = safe_parse(ride.get("scheduled_time") or ride.get("created_at")) or datetime.now(timezone.utc)
+    complete_dt = safe_parse(ride.get("complete_requested_at")) or datetime.now(timezone.utc)
+
+    s_date = start_dt.date()
+    completed_date = complete_dt.date()
+
+    # Planned End — multi-day me end_date, single-day me start hi
+    planned_raw = ride.get("end_date") or ride.get("scheduled_time")
+    planned_dt = safe_parse(planned_raw)
+    planned_date = planned_dt.date() if planned_dt else s_date
+
+    # Days = Max(End Date, Complete Date)
+    billing_end_date = max(planned_date, completed_date)
+    billing_days = (billing_end_date - s_date).days + 1
+    if billing_days < 1:
+        billing_days = 1
+
+    # Nights = Start Date se Complete Button wali Date tak
+    nights_stayed = (completed_date - s_date).days
+    if nights_stayed < 0:
+        nights_stayed = 0
+
+    final_km = float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or ride.get("distance") or 0)
+
+    # Single-day — purana fare hi rahega
+    if not ride.get("is_multi_day"):
+        final_fare = float(ride.get("fare") or 0)
+        billable_km = final_km
         update_data = {
             "status": "completed",
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "passenger_status": "dropped",
-            "total_km_driven": float(final_km)
+            "total_km_driven": final_km,
+            "actual_distance": final_km,
+            "actual_km": final_km,
+            "billable_km": billable_km,
+            "total_days": 1,
+            "total_nights": 0,
+            "complete_otp": None,
         }
-        supabase.table("rides").update(update_data).eq("id", ride_id).execute()
-        print(f"✅ Ride {ride_id} Completed - total_km_driven: {final_km} KM")
-        background_tasks.add_task(archive_and_delete_ride, ride_id)
-        return {"success": True, "total_km_driven": final_km}
+    else:
+        # Multi-day — vehicles table wale rates se
+        per_km = float(ride.get("per_km_used") or 20)
+        min_km = float(ride.get("min_km_used") or 250)
+        night_rate = float(ride.get("night_charge_per_night") or 500)
+        billable_km = max(final_km, min_km * billing_days)
+        final_fare = round(billable_km * per_km + nights_stayed * night_rate, 2)
+        update_data = {
+            "status": "completed",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "passenger_status": "dropped",
+           "total_km_driven": final_km,
+           "actual_distance": final_km,
+           "actual_km": final_km,
+           "billable_km": billable_km,
+           "total_days": billing_days,
+           "total_nights": nights_stayed,
+           "fare": final_fare,
+           "total_fare": final_fare,
+           "billing_end_date": billing_end_date.isoformat(),
+           "actual_end_date": complete_dt.isoformat(),
+           "complete_otp": None,
+        }
+
+    supabase.table("rides").update(update_data).eq("id", ride_id).execute()
+
+    try:
+        ride_res = supabase.table("rides").select("*").eq("id", ride_id).execute()
+        if ride_res.data:
+            ride_final = enrich_ride_with_driver(ride_res.data[0])
+            await notify_rider_ride_update(ride_id, ride_final, ws_type="completed")
     except Exception as e:
-        print(f"Complete Error {e}")
-        supabase.table("rides").update({"status":"completed", "completed_at": datetime.now(timezone.utc).isoformat()}).eq("id",ride_id).execute()
-        background_tasks.add_task(archive_and_delete_ride, ride_id)
-        return {"success": True}
+        print(f"verify-complete broadcast error {ride_id}: {e}")
+
+    background_tasks.add_task(archive_and_delete_ride, ride_id)
+    return {"success": True, "total_km_driven": final_km, "billable_km": billable_km, "total_days": billing_days if ride.get("is_multi_day") else 1, "total_nights": nights_stayed if ride.get("is_multi_day") else 0, "final_fare": final_fare}
+
+# ✅ NEW: Vehicle wise Complete OTP rule — Default TRUE (OTP माँगो)
+_vehicle_otp_cache = {}
+_vehicle_otp_cache_time = 0
+
+def get_require_complete_otp(vehicle_type: str) -> bool:
+    global _vehicle_otp_cache, _vehicle_otp_cache_time
+    try:
+        # 5 मिनट cache — हर ride पर DB मत मारो
+        now = time.time()
+        if now - _vehicle_otp_cache_time > 300:
+            _vehicle_otp_cache = {}
+            _vehicle_otp_cache_time = now
+
+        v_type = (vehicle_type or "").lower().strip()
+        if not v_type:
+            return True
+        if v_type in _vehicle_otp_cache:
+            return _vehicle_otp_cache[v_type]
+
+        res = supabase.table("vehicles").select("require_complete_otp").ilike("name", v_type).limit(1).execute()
+        if res.data:
+            val = res.data[0].get("require_complete_otp")
+            # null / True = OTP चाहिए, सिर्फ False = Direct
+            need_otp = True if val is None else bool(val)
+        else:
+            need_otp = True
+
+        _vehicle_otp_cache[v_type] = need_otp
+        return need_otp
+    except Exception as e:
+        print(f"require_complete_otp fetch error: {e}")
+        return True
+
+# ✅ NEW: Direct Complete — सिर्फ require_complete_otp = false वाली vehicle के लिए
+@app.put("/rides/{ride_id}/complete-direct")
+async def complete_direct_ride(ride_id: int, payload: CompleteRideRequest, background_tasks: BackgroundTasks):
+    res = supabase.table("rides").select("*").eq("id", ride_id).execute()
+    if not res.data:
+        raise HTTPException(404, "Ride nahi mili")
+    ride = res.data[0]
+
+    if ride.get("status") not in ["accepted", "started", "arrived", "complete_pending"]:
+        raise HTTPException(400, "Ride complete karne layak nahi hai")
+
+    # 🔒 SECURITY CHECK — Backend ही decide करेगा
+    # Driver App से आई value पर भरोसा मत करो
+    need_otp = get_require_complete_otp(ride.get("vehicle_type") or "")
+    if need_otp:
+        # OTP वाली ride गलती से भी Direct Complete नहीं होगी
+        raise HTTPException(409, "OTP required")
+
+    # --- नीचे का billing logic verify-complete-otp वाला ही है ---
+    def safe_parse(v):
+        if v is None or str(v) in ["", "None", "null"]:
+            return None
+        try:
+            d = datetime.fromisoformat(str(v).replace('Z', '+00:00'))
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=timezone.utc)
+            return d
+        except Exception:
+            return None
+
+    start_dt = safe_parse(ride.get("scheduled_time") or ride.get("created_at")) or datetime.now(timezone.utc)
+    complete_dt = safe_parse(ride.get("complete_requested_at")) or datetime.now(timezone.utc)
+
+    s_date = start_dt.date()
+    completed_date = complete_dt.date()
+
+    planned_raw = ride.get("end_date") or ride.get("scheduled_time")
+    planned_dt = safe_parse(planned_raw)
+    planned_date = planned_dt.date() if planned_dt else s_date
+
+    billing_end_date = max(planned_date, completed_date)
+    billing_days = (billing_end_date - s_date).days + 1
+    if billing_days < 1:
+        billing_days = 1
+
+    nights_stayed = (completed_date - s_date).days
+    if nights_stayed < 0:
+        nights_stayed = 0
+
+    final_km = float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or ride.get("distance") or 0)
+
+    if not ride.get("is_multi_day"):
+        final_fare = float(ride.get("fare") or 0)
+        billable_km = final_km
+        update_data = {
+            "status": "completed",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "passenger_status": "dropped",
+            "total_km_driven": final_km,
+            "actual_distance": final_km,
+            "actual_km": final_km,
+            "billable_km": billable_km,
+            "total_days": 1,
+            "total_nights": 0,
+            "complete_otp": None,
+        }
+    else:
+        per_km = float(ride.get("per_km_used") or 20)
+        min_km = float(ride.get("min_km_used") or 250)
+        night_rate = float(ride.get("night_charge_per_night") or 500)
+        billable_km = max(final_km, min_km * billing_days)
+        final_fare = round(billable_km * per_km + nights_stayed * night_rate, 2)
+        update_data = {
+            "status": "completed",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "passenger_status": "dropped",
+            "total_km_driven": final_km,
+            "billable_km": billable_km,
+            "actual_distance": final_km,
+            "actual_km": final_km,
+            "total_days": billing_days,
+            "total_nights": nights_stayed,
+            "fare": final_fare,
+            "total_fare": final_fare,
+            "billing_end_date": billing_end_date.isoformat(),
+            "actual_end_date": complete_dt.isoformat(),
+            "complete_otp": None,
+        }
+
+    supabase.table("rides").update(update_data).eq("id", ride_id).execute()
+
+    try:
+        ride_res = supabase.table("rides").select("*").eq("id", ride_id).execute()
+        if ride_res.data:
+            ride_final = enrich_ride_with_driver(ride_res.data[0])
+            await notify_rider_ride_update(ride_id, ride_final, ws_type="completed")
+    except Exception as e:
+        print(f"complete-direct broadcast error {ride_id}: {e}")
+
+    background_tasks.add_task(archive_and_delete_ride, ride_id)
+    return {"success": True, "total_km_driven": final_km, "billable_km": billable_km, "total_days": billing_days if ride.get("is_multi_day") else 1, "total_nights": nights_stayed if ride.get("is_multi_day") else 0, "final_fare": final_fare}
+
+# ✅ Purana /complete — Driver app purana ho to bhi na toote, isko request-complete par redirect karo
+@app.put("/rides/{ride_id}/complete")
+async def complete_ride_old(ride_id: int, payload: CompleteRideRequest):
+    return await request_complete_ride(ride_id, payload)
+
+
+    
 
 @app.put("/rides/{ride_id}/drop-complete")
-def drop_single_pool_ride(ride_id: int, group_id: str = Query(None), driver_id: str = Query(None), background_tasks: BackgroundTasks = None):
+async def drop_single_pool_ride(ride_id: int, group_id: str = Query(None), driver_id: str = Query(None), background_tasks: BackgroundTasks = None):
     res = supabase.table("rides").select("*").eq("id", ride_id).execute()
     if not res.data:
         raise HTTPException(404, "Ride नहीं मिली")
     ride = res.data[0]
     gid = group_id or ride.get("pool_group_id")
+    # 🔥 FIX: Update se PEHLE ride ka data save kar lo, taaki broadcast me kaam aaye
+    ride_before = enrich_ride_with_driver(dict(ride))
     supabase.table("rides").update({"status": "completed","passenger_status": "dropped","completed_at": datetime.now(timezone.utc).isoformat(),}).eq("id", ride_id).execute()
+    # 🔥 FIX: Isi passenger ko batao - Tum drop ho gaye, Ride khatam
+    try:
+        ride_before["status"] = "completed"
+        ride_before["passenger_status"] = "dropped"
+        await notify_rider_ride_update(ride_id, ride_before, ws_type="completed")
+        # Extra: Flutter ko saaf-saaf samajh aaye isliye drop wala type bhi bhejo
+        await manager.broadcast(ride_id, {"type": "passenger_dropped", "status": "completed", "ride_id": ride_id, "ride": ride_before})
+    except Exception as e:
+        print(f"drop-complete broadcast error {ride_id}: {e}")
     if background_tasks is not None:
         background_tasks.add_task(archive_and_delete_ride, ride_id)
     else:
@@ -1053,7 +1471,24 @@ def drop_single_pool_ride(ride_id: int, group_id: str = Query(None), driver_id: 
         booked = sum([int(r.get("seats_booked") or 1) for r in remaining_data])
         if remaining_data:
             total = int(remaining_data[0].get("total_seats") or remaining_data[0].get("max_pool_seats") or 4)
+    # 🔥 FIX: Baaki bache hue pool passengers ko bhi batao - 1 seat khali hui
+    if gid:
+        try:
+            remaining_rides = supabase.table("rides").select("id").eq("pool_group_id", gid).in_("status", ["accepted", "started"]).execute().data or []
+            for rr in remaining_rides:
+                await manager.broadcast(int(rr["id"]), {
+                    "type": "pool_seat_freed",
+                    "ride_id": int(rr["id"]),
+                    "booked_seats": booked,
+                    "total_seats": total,
+                    "left_seats": total - booked,
+                    "dropped_ride_id": ride_id
+                })
+        except Exception as e:
+            print(f"pool seat freed broadcast error: {e}")
     return {"success": True,"ride_id": ride_id,"status": "completed","booked_seats": booked,"total_seats": total,"left_seats": total - booked}
+
+
 
 @app.get("/rides/pool/group/{group_id}/driver/{driver_id}")
 def get_my_pooled_rides(group_id: str, driver_id: str):
@@ -1082,27 +1517,55 @@ def get_my_pooled_rides(group_id: str, driver_id: str):
     return {"rides": active,"booked_seats": booked,"total_seats": total,"left_seats": total - booked,"farthest_drop": farthest,"active_count": len(active),"total_count": len(active)}
 
 @app.put("/rides/{ride_id}/cancel")
-def cancel_ride(ride_id: int, background_tasks: BackgroundTasks, user_id: str = Query(None)):
+async def cancel_ride(ride_id: int, background_tasks: BackgroundTasks, user_id: str = Query(None)):
+    # 🔥 Cancel se PEHLE ride ka data le lo, taaki FCM ke liye token mile
+    ride_before = None
+    try:
+        r = supabase.table("rides").select("*").eq("id", ride_id).execute()
+        if r.data:
+            ride_before = enrich_ride_with_driver(r.data[0])
+    except:
+        pass
     supabase.table("rides").update({"status": "cancelled"}).eq("id", ride_id).execute()
     try:
         supabase.table("driver_offers").delete().eq("ride_id", ride_id).execute()
     except:
         pass
+    # 🔥 FIX: Rider ko cancelled bhejo + saare Drivers ko ride_taken bhejo
+    try:
+        if ride_before:
+            ride_before["status"] = "cancelled"
+            await notify_rider_ride_update(ride_id, ride_before, ws_type="cancelled")
+        else:
+            await manager.broadcast(ride_id, {"type": "cancelled", "status": "cancelled", "ride_id": ride_id})
+        await manager.broadcast_ride_taken(ride_id)
+    except Exception as e:
+        print(f"cancel broadcast error {ride_id}: {e}")
     try:
         background_tasks.add_task(archive_and_delete_ride, ride_id)
     except:
         pass
     return {"success": True}
 
+
+
 @app.put("/rides/{ride_id}/timeout")
-def timeout_ride(ride_id: int, background_tasks: BackgroundTasks):
+async def timeout_ride(ride_id: int, background_tasks: BackgroundTasks):
     supabase.table("rides").update({"status":"timeout"}).eq("id", ride_id).execute()
     try:
         supabase.table("driver_offers").delete().eq("ride_id", ride_id).execute()
     except:
         pass
+    # 🔥 FIX
+    try:
+        await manager.broadcast(ride_id, {"type": "timeout", "status": "timeout", "ride_id": ride_id})
+        await manager.broadcast_ride_taken(ride_id)
+    except:
+        pass
     background_tasks.add_task(archive_and_delete_ride, ride_id)
     return {"success": True}
+
+
 
 @app.post("/drivers/login")
 async def driver_login(payload: DriverLoginRequest):
@@ -1289,18 +1752,15 @@ def get_ride(ride_id: int):
 
 @app.get("/rides/ongoing/{user_id}")
 def get_ongoing(user_id: str):
-    res = supabase.table("rides").select("*").eq("user_id", user_id).in_("status", ["pending","searching","accepted","started","arrived","rider_accepted"]).order("id", desc=True).limit(1).execute()
+    res = supabase.table("rides").select("*").eq("user_id", user_id).in_("status", ["pending","searching","accepted","started","arrived","rider_accepted","complete_pending"]).order("id", desc=True).limit(1).execute()
     if not res.data:
         return None
     return enrich_ride_with_driver(res.data[0])
 
 @app.post("/rides")
 def create_ride(payload: RideCreateRequest, background_tasks: BackgroundTasks, user_id: str = Query(...)):
-    print(f"🔥 create_ride START user={user_id}")
-    # 1. Stringee टोकन जनरेट करें (राइडर कॉलिंग के लिए)
+    print(f"🔥 create_ride START user={user_id} country={payload.country_code} fare={payload.fare}")
     token, clean_id = generate_stringee_token(user_id, "new")
-
-    # 2. यात्रा प्रकार का सामान्यीकरण
     raw_type = payload.trip_type.lower()
     if "pool_parcel" in raw_type or "pool parcel" in raw_type:
         final_trip = "pool_parcel"
@@ -1310,39 +1770,35 @@ def create_ride(payload: RideCreateRequest, background_tasks: BackgroundTasks, u
         final_trip = "pool"
     else:
         final_trip = "ride"
-
-    # 3. वाहन जानकारी प्राप्त करें
-    v_res = supabase.table("vehicles").select("*").ilike("name", payload.vehicle_type).limit(1).execute()
+    # --- 1. COUNTRY + CURRENCY countries टेबल से ---
+    country_code = (payload.country_code or "IN").upper()
+    country_name = payload.country or "India"
+    currency_symbol = "₹"
+    currency_code = "INR"
+    try:
+        c_res = supabase.table("countries").select("*").eq("code", country_code).limit(1).execute()
+        if c_res.data:
+            country_name = c_res.data[0].get("name") or country_name
+            currency_symbol = c_res.data[0].get("currency_symbol") or currency_symbol
+            currency_code = c_res.data[0].get("currency_code") or currency_code
+    except Exception as e:
+        print(f"country fetch error {e}")
+    # --- 2. VEHICLE - नाम + country_code दोनों से ---
+    v_res = supabase.table("vehicles").select("*").ilike("name", payload.vehicle_type).eq("country_code", country_code).limit(1).execute()
     if not v_res.data:
-        v_res = supabase.table("vehicles").select("*").limit(1).execute()
+        v_res = supabase.table("vehicles").select("*").ilike("name", payload.vehicle_type).ilike("country_code", country_code).limit(1).execute()
+    if not v_res.data:
+        v_res = supabase.table("vehicles").select("*").ilike("name", payload.vehicle_type).limit(1).execute()
     vehicle_row = v_res.data[0] if v_res.data else {}
-
-    def to_bool(v):
-        if v is True or v == 1:
-            return True
-        if isinstance(v, str) and v.lower() == 'true':
-            return True
-        return False
-
-    has_offer = to_bool(vehicle_row.get("has_offer"))
-    has_offer_pool = to_bool(vehicle_row.get("has_offer_pool"))
-    final_status = "pending"
-    print(f"RIDE CREATE: {payload.vehicle_type} trip={final_trip} -> status={final_status}")
-
-    # 4. किराया गणना
-    correct_fare, slot, rate = calculate_fare_by_type(vehicle_row, payload.distance, final_trip, payload.scheduled_time)
-
-    # 5. सीट लॉजिक
+    # --- 3. FARE - राइडर ऐप से आया हुआ, बैकएंड दोबारा कैलकुलेट नहीं करेगा ---
+    correct_fare = float(payload.fare or 0)
     max_seats = int(vehicle_row.get("max_pool_seats") or 3)
     seats_needed = int(payload.seats or 1)
     if seats_needed < 1:
         seats_needed = 1
     if seats_needed > max_seats:
         seats_needed = max_seats
-
     pool_group_id = f"POOL_{uuid.uuid4().hex[:6].upper()}" if final_trip == "pool" else None
-
-    # 6. पूल ग्रुप लॉजिक (यदि पूल है, तो समान दिशा वाले ग्रुप में शामिल होने का प्रयास करें)
     if final_trip == "pool":
         try:
             active_pools = supabase.table("rides").select("pool_group_id, pickup_lat, pickup_lng, drop_lat, drop_lng").eq("trip_type", "pool").in_("status", ["pending", "accepted", "started", "searching"]).eq("vehicle_type", payload.vehicle_type).limit(30).execute().data or []
@@ -1367,14 +1823,20 @@ def create_ride(payload: RideCreateRequest, background_tasks: BackgroundTasks, u
                 pool_group_id = found_group
         except Exception as e:
             print(f"Pool seat check error {e}")
-        correct_fare = correct_fare * seats_needed
-
-    # 7. 🔥 हिंदी अनुवाद हटा दिया गया है (सर्वर स्लो होने का मुख्य कारण)
-    # अगर हिंदी एड्रेस चाहिए तो ऐप से ही भेजें, या बैकग्राउंड में करें।
     final_pickup_hi = payload.pickup_address_hi or payload.pickup_address
     final_drop_hi = payload.drop_address_hi or payload.drop_address
-
-    # 8. राइड डेटा बनाएं
+    is_multi = bool(payload.is_multi_day)
+    per_km_used = payload.per_km_used
+    min_km_used = payload.min_km_used
+    night_per_night = payload.night_charge_per_night
+    if is_multi:
+           # Flutter se nahi aaya to vehicles table se lo
+          if per_km_used is None:
+                per_km_used = vehicle_row.get("multi_day_per_km") or vehicle_row.get("fare_per_km") or 20
+          if min_km_used is None:
+                min_km_used = vehicle_row.get("multi_day_min_km") or 250
+          if night_per_night is None:
+                night_per_night = vehicle_row.get("night_charge_per_night") or 500
     ride_data = {
         "user_id": user_id,
         "pickup_lat": payload.pickup_lat,
@@ -1389,9 +1851,14 @@ def create_ride(payload: RideCreateRequest, background_tasks: BackgroundTasks, u
         "distance": payload.distance,
         "fare": correct_fare,
         "trip_type": final_trip,
-        "status": final_status,
+        "status": "pending",
         "otp": payload.otp,
-        "currency": "INR",
+        "currency": currency_symbol,
+        "currency_symbol": currency_symbol,
+        "currency_code": currency_code,
+        "fare_currency": currency_code,
+        "country": country_name,
+        "country_code": country_code,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "scheduled_time": payload.scheduled_time,
         "stringee_token": token,
@@ -1406,27 +1873,40 @@ def create_ride(payload: RideCreateRequest, background_tasks: BackgroundTasks, u
         "rider_phone": payload.rider_phone,
         "fcm_token": payload.fcm_token or payload.rider_fcm_token,
         "rider_fcm_token": payload.rider_fcm_token or payload.fcm_token,
+        "is_multi_day": is_multi,
+        "parcel_photo_url": payload.parcel_photo_url or payload.parcel_photo,
+        "parcel_photo": payload.parcel_photo or payload.parcel_photo_url,
+        "rider_id": payload.rider_id,
+        "device_id": payload.device_id,
+        "drop_phone": payload.drop_phone,
+
+        "end_date": payload.end_date if is_multi else None,
+        "total_days": int(payload.total_days or 1) if is_multi else 1,
+        "total_nights": int(payload.total_nights or 0) if is_multi else 0,
+        "per_km_used": float(per_km_used) if is_multi and per_km_used is not None else None,
+        "min_km_used": float(min_km_used) if is_multi and min_km_used is not None else None,
+        "night_charge_per_night": float(night_per_night) if is_multi and night_per_night is not None else None,
     }
-
-    # 9. डेटाबेस में डालें
-    try:
-        res = supabase.table("rides").insert(ride_data).execute()
-        if not res.data:
-            raise HTTPException(500, "Failed to create ride in DB")
-    except Exception as db_err:
-        print(f"❌ DB Insert Error: {db_err}")
-        raise HTTPException(500, f"Database Error: {str(db_err)}")
-
+    # Retry - Server disconnected वाले 500 से बचने के लिए
+    res = None
+    last_err = None
+    for attempt in range(3):
+        try:
+            res = supabase.table("rides").insert(ride_data).execute()
+            break
+        except Exception as db_err:
+            last_err = db_err
+            print(f"❌ DB Insert Retry {attempt+1}: {db_err}")
+            time.sleep(1)
+    if not res or not res.data:
+        raise HTTPException(500, f"Database Error: {str(last_err)}")
     new_ride = res.data[0]
-
-    # 10. 🔥 सबसे बड़ा बदलाव: ब्रॉडकास्ट और FCM को बैकग्राउंड में भेजें 
-    # (इससे API तुरंत रिस्पॉन्स देगा और टाइमआउट नहीं होगा)
     background_tasks.add_task(manager.broadcast_new_ride, new_ride)
     background_tasks.add_task(send_fcm_global, new_ride, payload.vehicle_type)
-
-    # 11. तुरंत रिस्पॉन्स दें
-    print(f"✅ Ride Created Successfully ID: {new_ride.get('id')}")
+    print(f"✅ Ride Created ID: {new_ride.get('id')} {country_name} {currency_symbol}{correct_fare}")
     return new_ride
+
+
 
 
 
@@ -1457,10 +1937,12 @@ async def accept_ride(ride_id: int, driver_id: str=Query(...)):
         pass
     await manager.broadcast_ride_taken(ride_id)
     final_ride = enrich_ride_with_driver(updated.data[0])
+    # 🔥 FIX: Rider ko WS + FCM bhejo - warna Rider ko pata hi nahi chalega
+    await notify_rider_ride_update(ride_id, final_ride, ws_type="ride_accepted")
     return {"success":True, "ride":final_ride}
 
 @app.put("/rides/{ride_id}/accept-pool")
-def accept_pool_along_route(ride_id: int, driver_id: str = Query(...), group_id: str = Query(...)):
+async def accept_pool_along_route(ride_id: int, driver_id: str = Query(...), group_id: str = Query(...)):
     d_res = supabase.table("drivers").select("id,name,phone,vehicle_number,vehicle_type,photo_url").or_(f"id.eq.{driver_id},driver_id.eq.{driver_id}").limit(1).execute()
     if not d_res.data:
         raise HTTPException(404, "Driver not found")
@@ -1489,6 +1971,8 @@ def accept_pool_along_route(ride_id: int, driver_id: str = Query(...), group_id:
     except:
         pass
     final_ride = enrich_ride_with_driver(res.data[0])
+    # 🔥 FIX: Pool Rider ko bhi WS + FCM
+    await notify_rider_ride_update(ride_id, final_ride, ws_type="ride_accepted")
     return {"success": True, "ride": final_ride, "booked": booked + int(res.data[0].get("seats_booked") or 1), "total": max_seats}
 
 @app.get("/rides/pool/along-route/{active_ride_id}")
@@ -1560,21 +2044,34 @@ def get_pool_rides_along_route(active_ride_id: int, driver_id: str = Query(...),
     return along[:8]
 
 @app.post("/rides/{ride_id}/verify-otp")
-def verify_ride_otp(ride_id: int, payload: OtpVerifyRequest):
+async def verify_ride_otp(ride_id: int, payload: OtpVerifyRequest):
     res = supabase.table("rides").select("id,otp,status").eq("id", ride_id).execute()
     if not res.data:
         raise HTTPException(404, "Ride not found")
     if str(res.data[0].get("otp","")).strip()!= str(payload.otp).strip():
         raise HTTPException(400, "Galat OTP")
     supabase.table("rides").update({"status": "started","started_at": datetime.now(timezone.utc).isoformat(), "passenger_status": "onboard"}).eq("id", ride_id).execute()
+    # 🔥 FIX: Rider ko batao Ride START ho gayi
+    try:
+        ride_res = supabase.table("rides").select("*").eq("id", ride_id).execute()
+        if ride_res.data:
+            ride_final = enrich_ride_with_driver(ride_res.data[0])
+            await notify_rider_ride_update(ride_id, ride_final, ws_type="started")
+    except Exception as e:
+        print(f"verify-otp broadcast error {ride_id}: {e}")
     return {"success": True}
+
+
 
 @app.get("/drivers/{driver_id}/active-ride")
 def get_active_ride(driver_id: str):
-    res = supabase.table("rides").select("*").eq("driver_id", driver_id).in_("status", ["accepted", "started", "arrived", "rider_accepted"]).order("id", desc=True).limit(10).execute()
+    res = supabase.table("rides").select("*").eq("driver_id", driver_id).in_("status", ["accepted", "started", "arrived", "rider_accepted","complete_pending"]).order("id", desc=True).limit(10).execute()
     if res.data:
         enriched = [enrich_ride_with_driver(r) for r in res.data]
         for r in enriched:
+           
+            if r.get("status") == "complete_pending":
+                return {"active": True, "rides": enriched, "ride": r}
             if r.get("status") == "rider_accepted":
                 return {"active": True, "rides": enriched, "ride": r, "need_final_confirm": True}
         return {"active": True, "rides": enriched, "ride": enriched[0]}
@@ -1662,21 +2159,6 @@ def get_driver_location_for_ride(ride_id: int):
         print(f"driver-location error {e}")
         raise HTTPException(500, str(e))
 
-@app.put("/rides/pool/group/{group_id}/complete")
-def complete_pool_group(group_id: str, driver_id: str = Query(None), background_tasks: BackgroundTasks = None):
-    try:
-        res = supabase.table("rides").select("id").eq("pool_group_id", group_id).in_("status", ["accepted","started","arrived","pending","searching"]).execute()
-        rides = res.data or []
-        if not rides:
-            return {"success": True, "message": "Already completed"}
-        for r in rides:
-            supabase.table("rides").update({"status": "completed","passenger_status": "dropped","completed_at": datetime.now(timezone.utc).isoformat()}).eq("id", r["id"]).execute()
-            if background_tasks:
-                background_tasks.add_task(archive_and_delete_ride, r["id"])
-        return {"success": True, "completed_count": len(rides), "group_id": group_id}
-    except Exception as e:
-        print(f"Group Complete Error {e}")
-        raise HTTPException(500, str(e))
 
 @app.get("/rides/{ride_id}/with-driver-location")
 def get_ride_with_driver_location(ride_id: int):
@@ -1699,6 +2181,31 @@ def get_ride_with_driver_location(ride_id: int):
         except:
             pass
     return ride
+
+@app.get("/rides/pool/group/{group_id}/complete")
+async def complete_pool_group(group_id: str, driver_id: str = Query(None), background_tasks: BackgroundTasks = None):
+    try:
+        res = supabase.table("rides").select("*").eq("pool_group_id", group_id).in_("status", ["accepted","started","arrived","pending","searching"]).execute()
+        rides = res.data or []
+        if not rides:
+            return {"success": True, "message": "Already completed"}
+        for r in rides:
+            rid = int(r["id"])
+            # 🔥 FIX: Har rider ko alag-alag uske ride_id par broadcast karo
+            try:
+                ride_final = enrich_ride_with_driver(dict(r))
+                ride_final["status"] = "completed"
+                await notify_rider_ride_update(rid, ride_final, ws_type="completed")
+            except Exception as e:
+                print(f"group complete broadcast error {rid}: {e}")
+            supabase.table("rides").update({"status": "completed","passenger_status": "dropped","completed_at": datetime.now(timezone.utc).isoformat()}).eq("id", rid).execute()
+            if background_tasks:
+                background_tasks.add_task(archive_and_delete_ride, rid)
+        return {"success": True, "completed_count": len(rides), "group_id": group_id}
+    except Exception as e:
+        print(f"Group Complete Error {e}")
+        raise HTTPException(500, str(e))
+
 
 @app.get("/admin/drivers")
 def get_all_drivers_admin():
