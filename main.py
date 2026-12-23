@@ -1711,7 +1711,29 @@ async def update_driver_location(driver_id: str, payload: DriverLocationRequest)
         raise HTTPException(404, "Driver not found")
     real_id = d_res.data[0]["id"]
     supabase.table("drivers").update({"current_latitude": lat, "current_longitude": lng, "last_seen": datetime.now(timezone.utc).isoformat(), "updated_at": datetime.now(timezone.utc).isoformat(), "is_online": True}).eq("id", real_id).execute()
+    manager.update_driver_location(driver_id, float(lat), float(lng))
+    manager.update_driver_location(real_id, float(lat), float(lng))
+    print(f"LOCATION {driver_id} -> {lat},{lng}")
+    try:
+        active = supabase.table("rides").select("id,pickup_lat,pickup_lng").in_("driver_id", [real_id, driver_id]).in_("status", ["accepted", "started", "arrived", "rider_accepted", "complete_pending"]).execute()
+        for r in active.data or []:
+            _km = haversine(float(lat), float(lng), float(r["pickup_lat"]), float(r["pickup_lng"]))
+            await manager.broadcast(int(r["id"]), {
+                "type": "driver_location",
+                "ride_id": int(r["id"]),
+                "driver_id": real_id,
+                "lat": float(lat), "lng": float(lng),
+                "latitude": float(lat), "longitude": float(lng),
+                "current_latitude": float(lat), "current_longitude": float(lng),
+                "driver_current_latitude": float(lat), "driver_current_longitude": float(lng),
+                "driver_distance_km": round(_km, 1),
+                "driver_time_min": max(1, math.ceil(_km / 25 * 60)),
+            })
+    except Exception as e:
+        print(f"driver_location broadcast error {e}")
     return {"success": True}
+
+
 
 @app.get("/rides/pending/list")
 def pending_rides(vehicle_type: str = Query(None), driver_id: str = Query(None), driver_lat: float = Query(None), driver_lng: float = Query(None)):
@@ -2150,9 +2172,20 @@ async def ws_drivers(ws: WebSocket, vehicle_type: str = Query(""), lat: float = 
                 if j.get("type") == "location_update":
                     nlat = j.get("lat") or j.get("latitude")
                     nlng = j.get("lng") or j.get("longitude")
-                    if nlat and nlng:
+                    if nlat and nlng and driver_id:
                         manager.update_driver_location(driver_id, float(nlat), float(nlng))
-            except:
+                        try:
+                            await asyncio.to_thread(lambda: supabase.table("drivers").update({
+                                "current_latitude": float(nlat),
+                                "current_longitude": float(nlng),
+                                "last_seen": datetime.now(timezone.utc).isoformat(),
+                                "updated_at": datetime.now(timezone.utc).isoformat(),
+                                "is_online": True,
+                            }).or_(f"id.eq.{driver_id},driver_id.eq.{driver_id}").execute())
+                            print(f"WS LOCATION {driver_id} -> {nlat},{nlng}")
+                        except Exception as e:
+                            print(f"ws location save error {e}")
+            except Exception:
                 pass
     except WebSocketDisconnect:
         print(f"WS Disconnect: {driver_id}")
@@ -2160,6 +2193,8 @@ async def ws_drivers(ws: WebSocket, vehicle_type: str = Query(""), lat: float = 
     except Exception as e:
         print(f"WS Error {driver_id}: {e}")
         manager.disconnect_driver(ws)
+
+
 
 
 
