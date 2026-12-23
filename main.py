@@ -1701,38 +1701,21 @@ async def get_directions_secure(origin: str = Query(...), dest: str = Query(...)
 
 
 @app.put("/drivers/{driver_id}/location")
-async def update_driver_location(driver_id: str, payload: DriverLocationRequest):
-    lat = payload.latitude if payload.latitude is not None else payload.lat
-    lng = payload.longitude if payload.longitude is not None else payload.lng
+async def update_driver_location(driver_id: str, data: dict):
+    lat = data.get("latitude")
+    lng = data.get("longitude")
     if lat is None or lng is None:
-        raise HTTPException(400, "lat/lng required")
-    d_res = supabase.table("drivers").select("id").or_(f"id.eq.{driver_id},driver_id.eq.{driver_id}").limit(1).execute()
-    if not d_res.data:
-        raise HTTPException(404, "Driver not found")
-    real_id = d_res.data[0]["id"]
-    supabase.table("drivers").update({"current_latitude": lat, "current_longitude": lng, "last_seen": datetime.now(timezone.utc).isoformat(), "updated_at": datetime.now(timezone.utc).isoformat(), "is_online": True}).eq("id", real_id).execute()
-    manager.update_driver_location(driver_id, float(lat), float(lng))
-    manager.update_driver_location(real_id, float(lat), float(lng))
-    print(f"LOCATION {driver_id} -> {lat},{lng}")
-    try:
-        active = supabase.table("rides").select("id,pickup_lat,pickup_lng").in_("driver_id", [real_id, driver_id]).in_("status", ["accepted", "started", "arrived", "rider_accepted", "complete_pending"]).execute()
-        for r in active.data or []:
-            _km = haversine(float(lat), float(lng), float(r["pickup_lat"]), float(r["pickup_lng"]))
-            await manager.broadcast(int(r["id"]), {
-                "type": "driver_location",
-                "ride_id": int(r["id"]),
-                "driver_id": real_id,
-                "lat": float(lat), "lng": float(lng),
-                "latitude": float(lat), "longitude": float(lng),
-                "current_latitude": float(lat), "current_longitude": float(lng),
-                "driver_current_latitude": float(lat), "driver_current_longitude": float(lng),
-                "driver_distance_km": round(_km, 1),
-                "driver_time_min": max(1, math.ceil(_km / 25 * 60)),
-            })
-    except Exception as e:
-        print(f"driver_location broadcast error {e}")
-    return {"success": True}
+        return {"ok": False}
 
+    # ✅ पुरानी लोकेशन से दूरी निकालकर actual_km में जोड़ना
+    # और नई लोकेशन लिखना, दोनों इसी एक call में होगा
+    supabase.rpc("update_driver_location_km", {
+        "p_driver_id": driver_id,
+        "p_lat": lat,
+        "p_lng": lng,
+    }).execute()
+
+    return {"ok": True}
 
 
 @app.get("/rides/pending/list")
