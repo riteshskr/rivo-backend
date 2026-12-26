@@ -1009,13 +1009,44 @@ def ai_ride_data(ride_id: int, user_id: str = Query(None),
     if res.data:
         ride, source = res.data[0], "rides"
 
-    # 2. न मिले तो rides_archive
+    # 2. ride_id गलत/खाली हो तो rider_phone से ताज़ा राइड लो
+    if not ride and rider_phone:
+        res = (
+            supabase.table("rides")
+            .select("*")
+            .eq("rider_phone", rider_phone)
+            .order("id", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if res.data:
+            ride, source = res.data[0], "rides_by_phone"
+
+    # 3. फिर भी न मिले तो user_id से ताज़ा राइड लो
+    if not ride and user_id:
+        res = (
+            supabase.table("rides")
+            .select("*")
+            .eq("user_id", user_id)
+            .order("id", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if res.data:
+            ride, source = res.data[0], "rides_by_user"
+
+    # 4. न मिले तो rides_archive
     if not ride:
         res = supabase.table("rides_archive").select("*").eq("original_ride_id", ride_id).limit(1).execute()
         if res.data:
             ride, source = res.data[0], "rides_archive"
 
-    # 3. वहाँ भी न मिले तो Voice Message, एक ही Ride पर 10 मिनट में दोबारा नहीं
+    print(
+        f"AI ride-data ride_id={ride_id} phone={rider_phone} "
+        f"user_id={user_id} found={bool(ride)} source={source}"
+    )
+
+    # 5. वहाँ भी न मिले तो Voice Message, एक ही Ride पर 10 मिनट में दोबारा नहीं
     if not ride:
         now = time.time()
         voice_sent = False
@@ -1035,6 +1066,7 @@ def ai_ride_data(ride_id: int, user_id: str = Query(None),
                 print(f"ai_voice_alerts insert error {e}")
         return {"found": False, "voice_sent": voice_sent,
                 "driver_name": None, "driver_phone": None, "vehicle_number": None}
+
     ride = enrich_ride_with_driver(ride)
     ride["found"] = True
     ride["source"] = source
