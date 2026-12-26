@@ -190,9 +190,25 @@ def enrich_ride_with_driver(ride: dict):
             ride["driver_stringee_user_id"] = d.get("stringee_user_id") or ride.get("driver_stringee_user_id")
             ride["driver_current_latitude"] = d.get("current_latitude")
             ride["driver_current_longitude"] = d.get("current_longitude")
+            # ✅ NEW: drivers टेबल की लोकेशन से pickup तक की दूरी
+            try:
+                _km = haversine(
+                    float(d.get("current_latitude")),
+                    float(d.get("current_longitude")),
+                    float(ride.get("pickup_lat")),
+                    float(ride.get("pickup_lng")),
+                )
+                if _km > 9000:
+                    raise ValueError("location missing")
+                ride["driver_distance_km"] = round(_km, 1)
+                ride["driver_time_min"] = max(1, math.ceil(_km / 25 * 60))
+            except:
+               ride["driver_distance_km"] = None
+               ride["driver_time_min"] = None
     except Exception as e:
         print(f"enrich error {e}")
     return ride
+
 
 # OPTIMIZED: Offers ke liye batch fetch
 def enrich_offers_with_photos(offers: list):
@@ -387,6 +403,8 @@ def send_fcm_global(ride_data: dict, vehicle_type: str = ""):
             title = f"RIDE {vehicle_type}!"
         cur = ride_data.get('currency') or ride_data.get('currency_symbol') or '₹'
         body = f"[{trip.upper()}{seats_info}] {ride_data.get('pickup_address','')[:40]} -> {ride_data.get('drop_address','')[:25]} | {cur}{ride_data.get('fare','')}"
+        if ride_data.get('remark'):
+            body = body + f" | Note: {str(ride_data.get('remark'))[:60]}"
 
 
         android_notif = messaging.AndroidNotification(
@@ -456,7 +474,7 @@ class RideCreateRequest(BaseModel):
     per_km_used: Optional[float] = None
     min_km_used: Optional[float] = None
     night_charge_per_night: Optional[float] = None  
-
+    remark: Optional[str] = None
 class DriverLoginRequest(BaseModel):
     driver_id: Optional[str]=None
     phone: Optional[str]=None
@@ -1516,6 +1534,33 @@ def get_my_pooled_rides(group_id: str, driver_id: str):
                 pass
     return {"rides": active,"booked_seats": booked,"total_seats": total,"left_seats": total - booked,"farthest_drop": farthest,"active_count": len(active),"total_count": len(active)}
 
+
+class FeedbackRequest(BaseModel):
+    driver_rating: Optional[int] = None
+    driver_remark: Optional[str] = None
+    app_rating: Optional[int] = None
+    app_remark: Optional[str] = None
+
+@app.put("/rides/{ride_id}/feedback")
+def save_feedback(ride_id: int, payload: FeedbackRequest):
+    data = {
+        "driver_rating": payload.driver_rating,
+        "driver_remark": payload.driver_remark,
+        "app_rating": payload.app_rating,
+        "app_remark": payload.app_remark,
+    }
+    try:
+        res = supabase.table("rides").update(data).eq("id", ride_id).execute()
+        if res.data:
+            return {"success": True, "saved_in": "rides"}
+        res2 = supabase.table("rides_archive").update(data).eq("original_ride_id", ride_id).execute()
+        if res2.data:
+            return {"success": True, "saved_in": "rides_archive"}
+        return {"success": False, "message": "Ride nahi mili"}
+    except Exception as e:
+        print(f"feedback save error {ride_id}: {e}")
+        raise HTTPException(500, str(e))
+
 @app.put("/rides/{ride_id}/cancel")
 async def cancel_ride(ride_id: int, background_tasks: BackgroundTasks, user_id: str = Query(None)):
     # 🔥 Cancel se PEHLE ride ka data le lo, taaki FCM ke liye token mile
@@ -1656,17 +1701,22 @@ async def get_directions_secure(origin: str = Query(...), dest: str = Query(...)
 
 
 @app.put("/drivers/{driver_id}/location")
-async def update_driver_location(driver_id: str, payload: DriverLocationRequest):
-    lat = payload.latitude if payload.latitude is not None else payload.lat
-    lng = payload.longitude if payload.longitude is not None else payload.lng
+async def update_driver_location(driver_id: str, data: dict):
+    lat = data.get("latitude")
+    lng = data.get("longitude")
     if lat is None or lng is None:
-        raise HTTPException(400, "lat/lng required")
-    d_res = supabase.table("drivers").select("id").or_(f"id.eq.{driver_id},driver_id.eq.{driver_id}").limit(1).execute()
-    if not d_res.data:
-        raise HTTPException(404, "Driver not found")
-    real_id = d_res.data[0]["id"]
-    supabase.table("drivers").update({"current_latitude": lat, "current_longitude": lng, "last_seen": datetime.now(timezone.utc).isoformat(), "updated_at": datetime.now(timezone.utc).isoformat(), "is_online": True}).eq("id", real_id).execute()
-    return {"success": True}
+        return {"ok": False}
+
+    # ✅ पुरानी लोकेशन से दूरी निकालकर actual_km में जोड़ना
+    # और नई लोकेशन लिखना, दोनों इसी एक call में होगा
+    supabase.rpc("update_driver_location_km", {
+        "p_driver_id": driver_id,
+        "p_lat": lat,
+        "p_lng": lng,
+    }).execute()
+
+    return {"ok": True}
+
 
 @app.get("/rides/pending/list")
 def pending_rides(vehicle_type: str = Query(None), driver_id: str = Query(None), driver_lat: float = Query(None), driver_lng: float = Query(None)):
@@ -1879,7 +1929,7 @@ def create_ride(payload: RideCreateRequest, background_tasks: BackgroundTasks, u
         "rider_id": payload.rider_id,
         "device_id": payload.device_id,
         "drop_phone": payload.drop_phone,
-
+        "remark": (payload.remark or "").strip() or None,
         "end_date": payload.end_date if is_multi else None,
         "total_days": int(payload.total_days or 1) if is_multi else 1,
         "total_nights": int(payload.total_nights or 0) if is_multi else 0,
@@ -2105,9 +2155,20 @@ async def ws_drivers(ws: WebSocket, vehicle_type: str = Query(""), lat: float = 
                 if j.get("type") == "location_update":
                     nlat = j.get("lat") or j.get("latitude")
                     nlng = j.get("lng") or j.get("longitude")
-                    if nlat and nlng:
+                    if nlat and nlng and driver_id:
                         manager.update_driver_location(driver_id, float(nlat), float(nlng))
-            except:
+                        try:
+                            await asyncio.to_thread(lambda: supabase.table("drivers").update({
+                                "current_latitude": float(nlat),
+                                "current_longitude": float(nlng),
+                                "last_seen": datetime.now(timezone.utc).isoformat(),
+                                "updated_at": datetime.now(timezone.utc).isoformat(),
+                                "is_online": True,
+                            }).or_(f"id.eq.{driver_id},driver_id.eq.{driver_id}").execute())
+                            print(f"WS LOCATION {driver_id} -> {nlat},{nlng}")
+                        except Exception as e:
+                            print(f"ws location save error {e}")
+            except Exception:
                 pass
     except WebSocketDisconnect:
         print(f"WS Disconnect: {driver_id}")
@@ -2115,6 +2176,8 @@ async def ws_drivers(ws: WebSocket, vehicle_type: str = Query(""), lat: float = 
     except Exception as e:
         print(f"WS Error {driver_id}: {e}")
         manager.disconnect_driver(ws)
+
+
 
 
 

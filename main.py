@@ -965,7 +965,80 @@ def get_ride_offers(ride_id: int):
     res = supabase.table("driver_offers").select("*").eq("ride_id", ride_id).eq("status","pending").order("offered_fare", desc=False).limit(50).execute()
     offers = enrich_offers_with_photos(res.data or [])
     return {"ride_id": ride_id, "offers": offers, "count": len(offers)}
+@app.get("/rides/{ride_id}")
+def get_ride(ride_id: int):
+    res = supabase.table("rides").select("*").eq("id", ride_id).execute()
+    if not res.data:
+        raise HTTPException(404, "Ride not found")
+    return enrich_ride_with_driver(res.data[0])
 
+# ✅ NEW: AI के हर Ride सवाल के लिए — rides -> rides_archive -> Voice Message
+SUPPORT_VOICE_PHONE = os.getenv("SUPPORT_VOICE_PHONE", "")  # वह तय नंबर, Render में डालना है
+_voice_sent_cache = {}
+
+def send_voice_message(to_phone: str, text: str):
+    """तय नंबर पर Voice Call करके संदेश सुनाओ"""
+    if not to_phone:
+        print("VOICE: SUPPORT_VOICE_PHONE set nahi hai")
+        return False
+    try:
+        token, _ = generate_stringee_token("rivo_support", "voice_alert")
+        r = httpx.post(
+            "https://api.stringee.com/v1/call2/callout",
+            headers={"X-STRINGEE-AUTH": token, "Content-Type": "application/json"},
+            json={
+                "from": {"type": "external", "number": os.getenv("STRINGEE_FROM_NUMBER", ""), "alias": "Rivo Taxi"},
+                "to": [{"type": "external", "number": to_phone, "alias": "Support"}],
+                "actions": [{"action": "talk", "text": text, "voice": "female", "language": "hi-in", "speed": 0}],
+            },
+            timeout=15,
+        )
+        print(f"VOICE to {to_phone}: {r.status_code} {r.text[:200]}")
+        return r.status_code == 200
+    except Exception as e:
+        print(f"VOICE error {e}")
+        return False
+
+@app.get("/rides/{ride_id}/ai-ride-data")
+def ai_ride_data(ride_id: int, user_id: str = Query(None),
+                 rider_phone: str = Query(None), question: str = Query("")):
+    ride, source = None, None
+
+    # 1. पहले rides टेबल
+    res = supabase.table("rides").select("*").eq("id", ride_id).execute()
+    if res.data:
+        ride, source = res.data[0], "rides"
+
+    # 2. न मिले तो rides_archive
+    if not ride:
+        res = supabase.table("rides_archive").select("*").eq("original_ride_id", ride_id).limit(1).execute()
+        if res.data:
+            ride, source = res.data[0], "rides_archive"
+
+    # 3. वहाँ भी न मिले तो Voice Message, एक ही Ride पर 10 मिनट में दोबारा नहीं
+    if not ride:
+        now = time.time()
+        voice_sent = False
+        if now - _voice_sent_cache.get(ride_id, 0) > 600:
+            _voice_sent_cache[ride_id] = now
+            msg = (f"Rivo Taxi se suchna hai. Ride number {ride_id} ka record nahi mila. "
+                   f"Rider ka number {rider_phone or user_id or 'nahi diya'} hai. "
+                   f"Unhone poochha hai: {question}")
+            voice_sent = send_voice_message(SUPPORT_VOICE_PHONE, msg)
+            try:
+                supabase.table("ai_voice_alerts").insert({
+                    "ride_id": ride_id, "user_id": user_id,
+                    "rider_phone": rider_phone, "question": question,
+                    "sent_to": SUPPORT_VOICE_PHONE, "voice_sent": voice_sent,
+                }).execute()
+            except Exception as e:
+                print(f"ai_voice_alerts insert error {e}")
+        return {"found": False, "voice_sent": voice_sent,
+                "driver_name": None, "driver_phone": None, "vehicle_number": None}
+    ride = enrich_ride_with_driver(ride)
+    ride["found"] = True
+    ride["source"] = source
+    return ride
 @app.put("/rides/{ride_id}/accept-offer")
 async def rider_accept_offer(ride_id: int, payload: AcceptOfferRequest):
     d_res = supabase.table("drivers").select("id,name,phone,vehicle_number,vehicle_type,fcm_token,photo_url,stringee_user_id").or_(f"id.eq.{payload.driver_id},driver_id.eq.{payload.driver_id}").limit(1).execute()
@@ -1791,14 +1864,6 @@ def get_vehicles(country_code: str = Query(None)):
     except Exception as e:
         print(f"vehicles error {e}")
         return []
-
-
-@app.get("/rides/{ride_id}")
-def get_ride(ride_id: int):
-    res = supabase.table("rides").select("*").eq("id", ride_id).execute()
-    if not res.data:
-        raise HTTPException(404, "Ride not found")
-    return enrich_ride_with_driver(res.data[0])
 
 @app.get("/rides/ongoing/{user_id}")
 def get_ongoing(user_id: str):
