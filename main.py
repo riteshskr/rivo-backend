@@ -1369,12 +1369,10 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
     nights_stayed = (completed_date - s_date).days
     if nights_stayed < 0:
         nights_stayed = 0
-
     final_km = float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or ride.get("distance") or 0)
-
     wait_min = int(payload.actual_waiting_minutes or ride.get("actual_waiting_minutes") or 0)
     wait_charge = float(payload.extra_waiting_charge or ride.get("extra_waiting_charge") or 0)
-
+    # Single-day — purana fare + extra waiting charge
     if not ride.get("is_multi_day"):
         final_fare = round(float(ride.get("fare") or 0) + wait_charge, 2)
         billable_km = final_km
@@ -1405,18 +1403,18 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
             "status": "completed",
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "passenger_status": "dropped",
-           "total_km_driven": final_km,
-           "actual_distance": final_km,
-           "actual_km": final_km,
-           "billable_km": billable_km,
-           "total_days": billing_days,
-           "total_nights": nights_stayed,
-           "fare": final_fare,
-           "total_fare": final_fare,
-           "billing_end_date": billing_end_date.isoformat(),
-           "actual_end_date": complete_dt.isoformat(),
-           "complete_otp": None,
-        }
+            "total_km_driven": final_km,
+            "actual_distance": final_km,
+            "actual_km": final_km,
+            "billable_km": billable_km,
+            "total_days": billing_days,
+            "total_nights": nights_stayed,
+            "fare": final_fare,
+            "total_fare": final_fare,
+            "billing_end_date": billing_end_date.isoformat(),
+            "actual_end_date": complete_dt.isoformat(),
+            "complete_otp": None,
+         }
 
     supabase.table("rides").update(update_data).eq("id", ride_id).execute()
 
@@ -1515,10 +1513,8 @@ async def complete_direct_ride(ride_id: int, payload: CompleteRideRequest, backg
         nights_stayed = 0
 
     final_km = float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or ride.get("distance") or 0)
-
     wait_min = int(payload.actual_waiting_minutes or ride.get("actual_waiting_minutes") or 0)
     wait_charge = float(payload.extra_waiting_charge or ride.get("extra_waiting_charge") or 0)
-
     if not ride.get("is_multi_day"):
         final_fare = round(float(ride.get("fare") or 0) + wait_charge, 2)
         billable_km = final_km
