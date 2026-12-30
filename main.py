@@ -2692,32 +2692,32 @@ from urllib.parse import unquote
 def resolve_link(url: str):
     try:
         # ✅ redirect follow मत करो, सिर्फ़ Location header लो
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *a, **k):
-        return None
-opener = urllib.request.build_opener(NoRedirect)
-final = url
-for i in range(6):
-    req = urllib.request.Request(final, headers={
-        "User-Agent": "Mozilla/5.0 (Linux; Android 13; moto g52) "
-                      "AppleWebKit/537.36 (KHTML, like Gecko) "
-                      "Chrome/120.0 Mobile Safari/537.36",
-        "Accept-Language": "en-IN,en;q=0.9",
-    })
-    try:
-        with opener.open(req, timeout=10) as r:
-            print("RESOLVE", i, r.status, final)
-            break
-    except urllib.error.HTTPError as e:
-        loc = e.headers.get("Location")
-        print("RESOLVE", i, e.code, "loc=", loc)
-        if not loc:
-            break          # 403 आया तो पिछला final ही रखो
-        from urllib.parse import urljoin
-        final = urljoin(final, loc)
-        if re.search(r"!3d-?\d|@-?\d|[?&]q=-?\d", final):
-            break          # lat,lng मिल गया, आगे मत जाओ
-print("RESOLVE final:", final)
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        opener = urllib.request.build_opener(NoRedirect)
+        final = url
+        for i in range(6):
+            req = urllib.request.Request(final, headers={
+                "User-Agent": "Mozilla/5.0 (Linux; Android 13; moto g52) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/120.0 Mobile Safari/537.36",
+                "Accept-Language": "en-IN,en;q=0.9",
+            })
+            try:
+                with opener.open(req, timeout=10) as r:
+                    print("RESOLVE", i, r.status, final)
+                    break
+            except urllib.error.HTTPError as e:
+                loc = e.headers.get("Location")
+                print("RESOLVE", i, e.code, "loc=", loc)
+                if not loc:
+                    break          # 403 आया तो पिछला final ही रखो
+                from urllib.parse import urljoin
+                final = urljoin(final, loc)
+                if re.search(r"!3d-?\d|@-?\d|[?&]q=-?\d", final):
+                    break          # lat,lng मिल गया, आगे मत जाओ
+        print("RESOLVE final:", final)
         s = unquote(final)
         pats = [
             r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)",
