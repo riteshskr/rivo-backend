@@ -1267,6 +1267,38 @@ async def update_km_live(ride_id: int, data: dict):
         pass
     return {"ok": True, "actual_km": km}
 
+@app.put("/rides/{ride_id}/update-waiting")
+async def update_waiting_live(ride_id: int, data: dict):
+    r_res = supabase.table("rides").select("id,status").eq("id", ride_id).execute()
+    if not r_res.data:
+        raise HTTPException(404, "Ride nahi mili")
+    if r_res.data[0].get("status") not in ["accepted", "started", "arrived", "complete_pending"]:
+        return {"ok": False, "message": "Ride active nahi hai"}
+
+    upd = {
+        "actual_waiting_minutes": int(data.get("actual_waiting_minutes") or 0),
+        "extra_waiting_charge": float(data.get("extra_waiting_charge") or 0),
+    }
+    # Driver App waiting_started_at bheje tabhi likho,
+    # na bheje to purani value mat mitao
+    if "waiting_started_at" in data:
+        upd["waiting_started_at"] = data.get("waiting_started_at")
+
+    supabase.table("rides").update(upd).eq("id", ride_id).execute()
+    print(f"UPDATE-WAITING ride={ride_id} min={upd['actual_waiting_minutes']} charge={upd['extra_waiting_charge']}")
+
+    # Rider ko live waiting batao
+    try:
+        await manager.broadcast(ride_id, {
+            "type": "waiting_updated",
+            "ride_id": ride_id,
+            "actual_waiting_minutes": upd["actual_waiting_minutes"],
+            "extra_waiting_charge": upd["extra_waiting_charge"],
+        })
+    except:
+        pass
+    return {"ok": True, **upd}
+
 
 
 
@@ -1304,8 +1336,8 @@ async def request_complete_ride(ride_id: int, payload: CompleteRideRequest):
       "complete_otp": otp,
       "complete_otp_expires": expires,
       "complete_requested_at": requested_at,
-      "actual_waiting_minutes": int(payload.actual_waiting_minutes or 0),
-      "extra_waiting_charge": float(payload.extra_waiting_charge or 0),
+      "actual_waiting_minutes": int(payload.actual_waiting_minutes or ride.get("actual_waiting_minutes") or 0),
+      "extra_waiting_charge": float(payload.extra_waiting_charge or ride.get("extra_waiting_charge") or 0),
       # Driver ne jo Km bheja usko save rakho, final bill verify par banega
       "total_km_driven": _km,
       "actual_distance": _km,
