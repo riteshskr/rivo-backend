@@ -1983,9 +1983,11 @@ def pending_rides(vehicle_type: str = Query(None), driver_id: str = Query(None),
 
 
 @app.get("/vehicles")
-def get_vehicles(country_code: str = Query(None)):
+def get_vehicles(country_code: str = Query(None), name: str = Query(None)):
     try:
         q = supabase.table("vehicles").select("*").order("name", desc=False)
+        if name:
+            q = q.ilike("name", name)
         if country_code:
             q = q.eq("country_code", country_code.lower())
         res = q.execute()
@@ -2126,7 +2128,11 @@ def create_ride(payload: RideCreateRequest, background_tasks: BackgroundTasks, u
         "drop_phone": payload.drop_phone,
         "remark": (payload.remark or "").strip() or None,
         "waiting_minutes": int(payload.waiting_minutes or 0),
-        "waiting_charge_per_minute": float(payload.waiting_charge_per_minute or 2),
+        "waiting_charge_per_minute": float(
+            vehicle_row.get("waiting_charge_per_minute")
+            or payload.waiting_charge_per_minute
+            or 2
+        ),
         "end_date": payload.end_date if is_multi else None,
         "total_days": int(payload.total_days or 1) if is_multi else 1,
         "total_nights": int(payload.total_nights or 0) if is_multi else 0,
