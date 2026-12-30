@@ -2684,3 +2684,32 @@ async def notify_driver_for_call(ride_id: int, payload: dict):
         print(f"notify-driver-call error {e}")
         return {"success": False, "error": str(e)}
 
+import re
+import urllib.request
+from urllib.parse import unquote
+
+@app.get("/resolve-link")
+def resolve_link(url: str):
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "Mozilla/5.0 (Android)"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            final = r.geturl()          # redirect के बाद का असली URL
+        print("RESOLVE final:", final)
+        s = unquote(final)
+        pats = [
+            r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)",
+            r"@(-?\d+\.\d+),(-?\d+\.\d+)",
+            r"[?&]q=(-?\d+\.\d+),(-?\d+\.\d+)",
+            r"[?&]ll=(-?\d+\.\d+),(-?\d+\.\d+)",
+            r"/(-?\d+\.\d+),(-?\d+\.\d+)",
+        ]
+        for p in pats:
+            m = re.search(p, s)
+            if m:
+                return {"ok": True, "final_url": final,
+                        "lat": float(m.group(1)), "lng": float(m.group(2))}
+        return {"ok": True, "final_url": final, "lat": None, "lng": None}
+    except Exception as e:
+        print("RESOLVE error:", e)
+        return {"ok": False, "error": str(e)}
