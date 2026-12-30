@@ -1236,13 +1236,15 @@ class CompleteRideRequest(BaseModel):
     total_km_driven: Optional[float] = 0
     actual_km: Optional[float] = 0
     actual_distance: Optional[float] = 0
-
+    actual_waiting_minutes: Optional[int] = 0
+    extra_waiting_charge: Optional[float] = 0
 class VerifyCompleteOtpRequest(BaseModel):
     otp: str
     total_km_driven: Optional[float] = 0
     actual_km: Optional[float] = 0
     actual_distance: Optional[float] = 0
-
+    actual_waiting_minutes: Optional[int] = 0
+    extra_waiting_charge: Optional[float] = 0
 # 1. Driver Complete dabayega — Ride COMPLETE NAHI hogi, sirf OTP jayega
 @app.put("/rides/{ride_id}/update-km")
 async def update_km_live(ride_id: int, data: dict):
@@ -1283,6 +1285,10 @@ async def request_complete_ride(ride_id: int, payload: CompleteRideRequest):
     # वही वापस भेज दो, नया OTP मत बनाओ
     if ride.get("status") == "complete_pending" and ride.get("complete_otp"):
         print(f"TABLE WALA OTP HI BHEJA: {ride.get('complete_otp')}")
+        supabase.table("rides").update({
+           "actual_waiting_minutes": int(payload.actual_waiting_minutes or ride.get("actual_waiting_minutes") or 0),
+           "extra_waiting_charge": float(payload.extra_waiting_charge or ride.get("extra_waiting_charge") or 0),
+           }).eq("id", ride_id).execute()
         send_complete_otp_to_rider(ride, str(ride.get("complete_otp")))
         return {"success": True, "message": "OTP Rider ko bhej diya"}
 
@@ -1298,6 +1304,8 @@ async def request_complete_ride(ride_id: int, payload: CompleteRideRequest):
       "complete_otp": otp,
       "complete_otp_expires": expires,
       "complete_requested_at": requested_at,
+      "actual_waiting_minutes": int(payload.actual_waiting_minutes or 0),
+      "extra_waiting_charge": float(payload.extra_waiting_charge or 0),
       # Driver ne jo Km bheja usko save rakho, final bill verify par banega
       "total_km_driven": _km,
       "actual_distance": _km,
@@ -1361,12 +1369,12 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
     nights_stayed = (completed_date - s_date).days
     if nights_stayed < 0:
         nights_stayed = 0
-
     final_km = float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or ride.get("distance") or 0)
-
-    # Single-day — purana fare hi rahega
+    wait_min = int(payload.actual_waiting_minutes or ride.get("actual_waiting_minutes") or 0)
+    wait_charge = float(payload.extra_waiting_charge or ride.get("extra_waiting_charge") or 0)
+    # Single-day — purana fare + extra waiting charge
     if not ride.get("is_multi_day"):
-        final_fare = float(ride.get("fare") or 0)
+        final_fare = round(float(ride.get("fare") or 0) + wait_charge, 2)
         billable_km = final_km
         update_data = {
             "status": "completed",
@@ -1378,6 +1386,10 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
             "billable_km": billable_km,
             "total_days": 1,
             "total_nights": 0,
+            "actual_waiting_minutes": wait_min,
+            "extra_waiting_charge": wait_charge,
+            "fare": final_fare,
+            "total_fare": final_fare,
             "complete_otp": None,
         }
     else:
@@ -1391,18 +1403,18 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
             "status": "completed",
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "passenger_status": "dropped",
-           "total_km_driven": final_km,
-           "actual_distance": final_km,
-           "actual_km": final_km,
-           "billable_km": billable_km,
-           "total_days": billing_days,
-           "total_nights": nights_stayed,
-           "fare": final_fare,
-           "total_fare": final_fare,
-           "billing_end_date": billing_end_date.isoformat(),
-           "actual_end_date": complete_dt.isoformat(),
-           "complete_otp": None,
-        }
+            "total_km_driven": final_km,
+            "actual_distance": final_km,
+            "actual_km": final_km,
+            "billable_km": billable_km,
+            "total_days": billing_days,
+            "total_nights": nights_stayed,
+            "fare": final_fare,
+            "total_fare": final_fare,
+            "billing_end_date": billing_end_date.isoformat(),
+            "actual_end_date": complete_dt.isoformat(),
+            "complete_otp": None,
+         }
 
     supabase.table("rides").update(update_data).eq("id", ride_id).execute()
 
@@ -1415,7 +1427,8 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
         print(f"verify-complete broadcast error {ride_id}: {e}")
 
     background_tasks.add_task(archive_and_delete_ride, ride_id)
-    return {"success": True, "total_km_driven": final_km, "billable_km": billable_km, "total_days": billing_days if ride.get("is_multi_day") else 1, "total_nights": nights_stayed if ride.get("is_multi_day") else 0, "final_fare": final_fare}
+    return {"success": True, "total_km_driven": final_km, "billable_km": billable_km, "total_days": billing_days if ride.get("is_multi_day") else 1, "total_nights": nights_stayed if ride.get("is_multi_day") else 0, "final_fare": final_fare, "actual_waiting_minutes": wait_min, "extra_waiting_charge": wait_charge}
+
 
 # ✅ NEW: Vehicle wise Complete OTP rule — Default TRUE (OTP माँगो)
 _vehicle_otp_cache = {}
@@ -1500,9 +1513,10 @@ async def complete_direct_ride(ride_id: int, payload: CompleteRideRequest, backg
         nights_stayed = 0
 
     final_km = float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or ride.get("distance") or 0)
-
+    wait_min = int(payload.actual_waiting_minutes or ride.get("actual_waiting_minutes") or 0)
+    wait_charge = float(payload.extra_waiting_charge or ride.get("extra_waiting_charge") or 0)
     if not ride.get("is_multi_day"):
-        final_fare = float(ride.get("fare") or 0)
+        final_fare = round(float(ride.get("fare") or 0) + wait_charge, 2)
         billable_km = final_km
         update_data = {
             "status": "completed",
@@ -1514,6 +1528,10 @@ async def complete_direct_ride(ride_id: int, payload: CompleteRideRequest, backg
             "billable_km": billable_km,
             "total_days": 1,
             "total_nights": 0,
+            "actual_waiting_minutes": wait_min,
+            "extra_waiting_charge": wait_charge,
+            "fare": final_fare,
+            "total_fare": final_fare,
             "complete_otp": None,
         }
     else:
@@ -1550,7 +1568,8 @@ async def complete_direct_ride(ride_id: int, payload: CompleteRideRequest, backg
         print(f"complete-direct broadcast error {ride_id}: {e}")
 
     background_tasks.add_task(archive_and_delete_ride, ride_id)
-    return {"success": True, "total_km_driven": final_km, "billable_km": billable_km, "total_days": billing_days if ride.get("is_multi_day") else 1, "total_nights": nights_stayed if ride.get("is_multi_day") else 0, "final_fare": final_fare}
+    return {"success": True, "total_km_driven": final_km, "billable_km": billable_km, "total_days": billing_days if ride.get("is_multi_day") else 1, "total_nights": nights_stayed if ride.get("is_multi_day") else 0, "final_fare": final_fare, "actual_waiting_minutes": wait_min, "extra_waiting_charge": wait_charge}
+
 
 # ✅ Purana /complete — Driver app purana ho to bhi na toote, isko request-complete par redirect karo
 @app.put("/rides/{ride_id}/complete")
