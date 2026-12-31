@@ -1863,7 +1863,7 @@ async def get_directions_secure(origin: str = Query(...), dest: str = Query(...)
         o_lat, o_lng = origin.split(',')
         d_lat, d_lng = dest.split(',')
         # OSRM को lng,lat चाहिए होता है, lat,lng नहीं
-        osrm_url = f"http://router.project-osrm.org/route/v1/driving/{o_lng.strip()},{o_lat.strip()};{d_lng.strip()},{d_lat.strip()}?overview=full&geometries=polyline"
+        osrm_url = f"https://router.project-osrm.org/route/v1/driving/{o_lng.strip()},{o_lat.strip()};{d_lng.strip()},{d_lat.strip()}?overview=full&geometries=polyline"
         async with httpx.AsyncClient(timeout=10, http2=False) as client:
             r = await client.get(osrm_url)
             data = r.json()

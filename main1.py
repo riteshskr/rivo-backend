@@ -475,6 +475,8 @@ class RideCreateRequest(BaseModel):
     min_km_used: Optional[float] = None
     night_charge_per_night: Optional[float] = None  
     remark: Optional[str] = None
+    waiting_minutes: Optional[int] = 0
+    waiting_charge_per_minute: Optional[float] = 2
 class DriverLoginRequest(BaseModel):
     driver_id: Optional[str]=None
     phone: Optional[str]=None
@@ -659,6 +661,7 @@ async def notify_rider_ride_update(ride_id: int, ride_final: dict, ws_type: str 
                 "vehicle_number": str(ride_final.get("vehicle_number") or ""),
                 "fare": str(ride_final.get("fare") or ""),
                 "otp": str(ride_final.get("otp") or ""),
+                "bill_json": json.dumps(ride_final.get("bill") or {}, default=str),
                 "ride_json": json.dumps(ride_final, default=str),
             },
             android=messaging.AndroidConfig(priority="high"),
@@ -733,24 +736,40 @@ def archive_and_delete_ride(ride_id: int):
             pass
     except Exception as e:
         print(f"Archive Error {e}")
-
-
+def make_bill(ride, final_fare, final_km, wait_min, agreed_wait, wait_rate, wait_charge):
+    extra_min = max(0, wait_min - agreed_wait)
+    base_fare = round(float(final_fare) - float(wait_charge), 2)
+    return {
+        "ride_id": ride.get("id"),
+        "pickup_address": ride.get("pickup_address"),
+        "drop_address": ride.get("drop_address"),
+        "vehicle_type": ride.get("vehicle_type"),
+        "vehicle_number": ride.get("vehicle_number"),
+        "driver_name": ride.get("driver_name"),
+        "distance_km": round(float(final_km or 0), 2),
+        "base_fare": base_fare,
+        "waiting_agreed_minutes": agreed_wait,
+        "waiting_actual_minutes": wait_min,
+        "waiting_extra_minutes": extra_min,
+        "waiting_charge_per_minute": wait_rate,
+        "waiting_charge": round(float(wait_charge), 2),
+        "total_fare": round(float(final_fare), 2),
+        "currency": ride.get("currency_symbol") or ride.get("currency") or "₹",
+    }
 
 TIMEOUT_MINUTES = 10
 is_timeout_running = False
+
 async def auto_timeout_checker():
-    await asyncio.sleep(10)  # Server को पहले उठने दो
+    await asyncio.sleep(10)
     global is_timeout_running
     while True:
-        # अगर पिछला Checker अभी भी चल रहा है तो नया Skip कर दो
         if is_timeout_running:
-            print("पिछला Checker चल रहा है, Skip...")
             await asyncio.sleep(30)
             continue
         is_timeout_running = True
         try:
             now = datetime.now(timezone.utc)
-            # FIX 1: DB Call को Thread में चलाओ, ताकि FastAPI Block न हो
             pending_res = await asyncio.to_thread(
                 lambda: supabase.table("rides")
                 .select("id,created_at,scheduled_time,status")
@@ -795,7 +814,6 @@ async def auto_timeout_checker():
                         await asyncio.to_thread(archive_and_delete_ride, ride_id)
                     except Exception as e:
                         print(f"Timeout fail {ride_id}: {e}")
-            # 👇 ध्यान दो - ये for लूप के बाहर है, अंदर नहीं
             try:
                 rider_acc_res = await asyncio.to_thread(
                     lambda: supabase.table("rides").select("id,offer_expires_at,driver_id,vehicle_type").eq("status", "rider_accepted").limit(10).execute()
@@ -823,7 +841,7 @@ async def auto_timeout_checker():
         except Exception as e:
             print(f"auto_timeout outer error {e}")
         finally:
-            is_timeout_running = False  # Lock खोलना बहुत जरूरी
+            is_timeout_running = False
         await asyncio.sleep(60)
 
 @app.on_event("startup")
@@ -971,6 +989,25 @@ def get_ride(ride_id: int):
     if not res.data:
         raise HTTPException(404, "Ride not found")
     return enrich_ride_with_driver(res.data[0])
+@app.get("/rides/{ride_id}/bill")
+def get_ride_bill(ride_id: int):
+    res = supabase.table("rides").select("*").eq("id", ride_id).execute()
+    ride = res.data[0] if res.data else None
+    if not ride:
+        res = supabase.table("rides_archive").select("*").eq("original_ride_id", ride_id).limit(1).execute()
+        ride = res.data[0] if res.data else None
+    if not ride:
+        raise HTTPException(404, "Bill nahi mila")
+    ride = enrich_ride_with_driver(ride)
+    wait_min = int(ride.get("actual_waiting_minutes") or 0)
+    agreed_wait = int(ride.get("waiting_minutes") or 0)
+    wait_rate = float(ride.get("waiting_charge_per_minute") or 2)
+    wait_charge = 0 if ride.get("is_multi_day") else float(ride.get("extra_waiting_charge") or 0)
+    final_fare = float(ride.get("total_fare") or ride.get("fare") or 0)
+    final_km = float(ride.get("actual_km") or ride.get("total_km_driven") or ride.get("distance") or 0)
+    bill = make_bill(ride, final_fare, final_km, wait_min, agreed_wait, wait_rate, wait_charge)
+    bill["ride_id"] = ride_id
+    return {"success": True, "bill": bill}
 
 # ✅ NEW: AI के हर Ride सवाल के लिए — rides -> rides_archive -> Voice Message
 SUPPORT_VOICE_PHONE = os.getenv("SUPPORT_VOICE_PHONE", "")  # वह तय नंबर, Render में डालना है
@@ -1403,7 +1440,11 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
         nights_stayed = 0
     final_km = float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or ride.get("distance") or 0)
     wait_min = int(payload.actual_waiting_minutes or ride.get("actual_waiting_minutes") or 0)
-    wait_charge = float(payload.extra_waiting_charge or ride.get("extra_waiting_charge") or 0)
+    agreed_wait = int(ride.get("waiting_minutes") or 0)
+    wait_rate = float(ride.get("waiting_charge_per_minute") or 2)
+    # Offer me bola gaya waiting se upar jitna gaya, sirf usi ka charge
+    extra_wait_min = max(0, wait_min - agreed_wait)
+    wait_charge = round(extra_wait_min * wait_rate, 2)
     # Single-day — purana fare + extra waiting charge
     if not ride.get("is_multi_day"):
         final_fare = round(float(ride.get("fare") or 0) + wait_charge, 2)
@@ -1449,17 +1490,18 @@ async def verify_complete_otp(ride_id: int, payload: VerifyCompleteOtpRequest, b
          }
 
     supabase.table("rides").update(update_data).eq("id", ride_id).execute()
-
+    bill = make_bill(ride, final_fare, final_km, wait_min, agreed_wait, wait_rate, wait_charge if not ride.get("is_multi_day") else 0)
+    print(f"BILL ride={ride_id} {bill}")
     try:
         ride_res = supabase.table("rides").select("*").eq("id", ride_id).execute()
         if ride_res.data:
             ride_final = enrich_ride_with_driver(ride_res.data[0])
+            ride_final["bill"] = bill
             await notify_rider_ride_update(ride_id, ride_final, ws_type="completed")
     except Exception as e:
         print(f"verify-complete broadcast error {ride_id}: {e}")
-
     background_tasks.add_task(archive_and_delete_ride, ride_id)
-    return {"success": True, "total_km_driven": final_km, "billable_km": billable_km, "total_days": billing_days if ride.get("is_multi_day") else 1, "total_nights": nights_stayed if ride.get("is_multi_day") else 0, "final_fare": final_fare, "actual_waiting_minutes": wait_min, "extra_waiting_charge": wait_charge}
+    return {"success": True, "total_km_driven": final_km, "billable_km": billable_km, "total_days": billing_days if ride.get("is_multi_day") else 1, "total_nights": nights_stayed if ride.get("is_multi_day") else 0, "final_fare": final_fare, "actual_waiting_minutes": wait_min, "extra_waiting_charge": wait_charge, "bill": bill}
 
 
 # ✅ NEW: Vehicle wise Complete OTP rule — Default TRUE (OTP माँगो)
@@ -1546,7 +1588,10 @@ async def complete_direct_ride(ride_id: int, payload: CompleteRideRequest, backg
 
     final_km = float(payload.total_km_driven or payload.actual_km or payload.actual_distance or ride.get("total_km_driven") or ride.get("distance") or 0)
     wait_min = int(payload.actual_waiting_minutes or ride.get("actual_waiting_minutes") or 0)
-    wait_charge = float(payload.extra_waiting_charge or ride.get("extra_waiting_charge") or 0)
+    agreed_wait = int(ride.get("waiting_minutes") or 0)
+    wait_rate = float(ride.get("waiting_charge_per_minute") or 2)
+    extra_wait_min = max(0, wait_min - agreed_wait)
+    wait_charge = round(extra_wait_min * wait_rate, 2)
     if not ride.get("is_multi_day"):
         final_fare = round(float(ride.get("fare") or 0) + wait_charge, 2)
         billable_km = final_km
@@ -1590,17 +1635,19 @@ async def complete_direct_ride(ride_id: int, payload: CompleteRideRequest, backg
         }
 
     supabase.table("rides").update(update_data).eq("id", ride_id).execute()
-
+    bill = make_bill(ride, final_fare, final_km, wait_min, agreed_wait, wait_rate, wait_charge if not ride.get("is_multi_day") else 0)
+    print(f"BILL ride={ride_id} {bill}")
     try:
         ride_res = supabase.table("rides").select("*").eq("id", ride_id).execute()
         if ride_res.data:
             ride_final = enrich_ride_with_driver(ride_res.data[0])
+            ride_final["bill"] = bill
             await notify_rider_ride_update(ride_id, ride_final, ws_type="completed")
     except Exception as e:
         print(f"complete-direct broadcast error {ride_id}: {e}")
 
     background_tasks.add_task(archive_and_delete_ride, ride_id)
-    return {"success": True, "total_km_driven": final_km, "billable_km": billable_km, "total_days": billing_days if ride.get("is_multi_day") else 1, "total_nights": nights_stayed if ride.get("is_multi_day") else 0, "final_fare": final_fare, "actual_waiting_minutes": wait_min, "extra_waiting_charge": wait_charge}
+    return {"success": True, "total_km_driven": final_km, "billable_km": billable_km, "total_days": billing_days if ride.get("is_multi_day") else 1, "total_nights": nights_stayed if ride.get("is_multi_day") else 0, "final_fare": final_fare, "actual_waiting_minutes": wait_min, "extra_waiting_charge": wait_charge, "bill": bill}
 
 
 # ✅ Purana /complete — Driver app purana ho to bhi na toote, isko request-complete par redirect karo
@@ -1936,9 +1983,11 @@ def pending_rides(vehicle_type: str = Query(None), driver_id: str = Query(None),
 
 
 @app.get("/vehicles")
-def get_vehicles(country_code: str = Query(None)):
+def get_vehicles(country_code: str = Query(None), name: str = Query(None)):
     try:
         q = supabase.table("vehicles").select("*").order("name", desc=False)
+        if name:
+            q = q.ilike("name", name)
         if country_code:
             q = q.eq("country_code", country_code.lower())
         res = q.execute()
@@ -2078,6 +2127,12 @@ def create_ride(payload: RideCreateRequest, background_tasks: BackgroundTasks, u
         "device_id": payload.device_id,
         "drop_phone": payload.drop_phone,
         "remark": (payload.remark or "").strip() or None,
+        "waiting_minutes": int(payload.waiting_minutes or 0),
+        "waiting_charge_per_minute": float(
+            vehicle_row.get("waiting_charge_per_minute")
+            or payload.waiting_charge_per_minute
+            or 2
+        ),
         "end_date": payload.end_date if is_multi else None,
         "total_days": int(payload.total_days or 1) if is_multi else 1,
         "total_nights": int(payload.total_nights or 0) if is_multi else 0,
@@ -2635,3 +2690,54 @@ async def notify_driver_for_call(ride_id: int, payload: dict):
         print(f"notify-driver-call error {e}")
         return {"success": False, "error": str(e)}
 
+import re
+import urllib.request
+from urllib.parse import unquote
+
+@app.get("/resolve-link")
+def resolve_link(url: str):
+    try:
+        # ✅ redirect follow मत करो, सिर्फ़ Location header लो
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        opener = urllib.request.build_opener(NoRedirect)
+        final = url
+        for i in range(6):
+            req = urllib.request.Request(final, headers={
+                "User-Agent": "Mozilla/5.0 (Linux; Android 13; moto g52) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/120.0 Mobile Safari/537.36",
+                "Accept-Language": "en-IN,en;q=0.9",
+            })
+            try:
+                with opener.open(req, timeout=10) as r:
+                    print("RESOLVE", i, r.status, final)
+                    break
+            except urllib.error.HTTPError as e:
+                loc = e.headers.get("Location")
+                print("RESOLVE", i, e.code, "loc=", loc)
+                if not loc:
+                    break          # 403 आया तो पिछला final ही रखो
+                from urllib.parse import urljoin
+                final = urljoin(final, loc)
+                if re.search(r"!3d-?\d|@-?\d|[?&]q=-?\d", final):
+                    break          # lat,lng मिल गया, आगे मत जाओ
+        print("RESOLVE final:", final)
+        s = unquote(final)
+        pats = [
+            r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)",
+            r"@(-?\d+\.\d+),(-?\d+\.\d+)",
+            r"[?&]q=(-?\d+\.\d+),(-?\d+\.\d+)",
+            r"[?&]ll=(-?\d+\.\d+),(-?\d+\.\d+)",
+            r"/(-?\d+\.\d+),(-?\d+\.\d+)",
+        ]
+        for p in pats:
+            m = re.search(p, s)
+            if m:
+                return {"ok": True, "final_url": final,
+                        "lat": float(m.group(1)), "lng": float(m.group(2))}
+        return {"ok": True, "final_url": final, "lat": None, "lng": None}
+    except Exception as e:
+        print("RESOLVE error:", e)
+        return {"ok": False, "error": str(e)}
