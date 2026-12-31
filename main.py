@@ -1108,6 +1108,72 @@ def ai_ride_data(ride_id: int, user_id: str = Query(None),
     ride["found"] = True
     ride["source"] = source
     return ride
+# ✅ NEW: keyword match na ho to Gemini, phir Groq se row id lo
+AI_MATCH_PROMPT = """Rider ne taxi app me ye sawal bola hai: "{q}"
+Neeche sawalo ki list hai, har line me id aur uske keyword hain:
+{rows}
+Rider ka sawal inme se jis se sabse zyada milta hai, sirf uska id number likho.
+Kisi se na mile to sirf 0 likho. Aur kuch mat likho."""
+
+async def _ai_id_gemini(prompt: str):
+    key = os.getenv("GEMINI_API_KEY", "")
+    if not key:
+        print("AI gemini: key nahi mili")
+        return None
+    model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            headers={"x-goog-api-key": key},
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+        )
+    print("AI gemini", r.status_code, r.text[:200])
+    if r.status_code != 200:
+        return None
+    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+
+async def _ai_id_groq(prompt: str):
+    key = os.getenv("GROQ_API_KEY", "")
+    if not key:
+        print("AI groq: key nahi mili")
+        return None
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0,
+            },
+        )
+    print("AI groq", r.status_code, r.text[:200])
+    if r.status_code != 200:
+        return None
+    return r.json()["choices"][0]["message"]["content"]
+
+@app.post("/ai/match")
+async def ai_match(payload: dict):
+    q = str(payload.get("question", "")).strip()
+    rows = payload.get("rows", [])
+    if not q or not rows:
+        return {"id": 0}
+    valid_ids = {int(r["id"]) for r in rows}
+    lines = "\n".join(f"{r['id']}: {r['keywords']}" for r in rows)
+    prompt = AI_MATCH_PROMPT.format(q=q, rows=lines)
+    for fn in (_ai_id_gemini, _ai_id_groq):
+        try:
+            ans = await fn(prompt)
+        except Exception as e:
+            print("AI match error", e)
+            ans = None
+        if ans:
+            m = re.search(r"\d+", ans)
+            if m and int(m.group()) in valid_ids:
+                print(f"AI match q={q} id={m.group()}")
+                return {"id": int(m.group())}
+    print(f"AI match q={q} id=0")
+    return {"id": 0}
 @app.put("/rides/{ride_id}/accept-offer")
 async def rider_accept_offer(ride_id: int, payload: AcceptOfferRequest):
     d_res = supabase.table("drivers").select("id,name,phone,vehicle_number,vehicle_type,fcm_token,photo_url,stringee_user_id").or_(f"id.eq.{payload.driver_id},driver_id.eq.{payload.driver_id}").limit(1).execute()
