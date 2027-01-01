@@ -1018,9 +1018,10 @@ def get_ride_bill(ride_id: int):
     bill["ride_id"] = ride_id
     return {"success": True, "bill": bill}
 
-# ✅ NEW: AI के हर Ride सवाल के लिए — rides -> rides_archive -> Voice Message
 SUPPORT_VOICE_PHONE = os.getenv("SUPPORT_VOICE_PHONE", "")  # वह तय नंबर, Render में डालना है
 _voice_sent_cache = {}
+_archive_words_cache = ()
+_archive_words_time = 0
 
 def send_voice_message(to_phone: str, text: str):
     """तय नंबर पर Voice Call करके संदेश सुनाओ"""
@@ -1081,18 +1082,40 @@ def ai_ride_data(ride_id: int, user_id: str = Query(None),
         if res.data:
             ride, source = res.data[0], "rides_by_user"
 
-    # 4. न मिले तो rides_archive
-    if not ride:
+    # 4. archive में सिर्फ तभी जाओ जब सवाल search_archive=true वाले
+    #    ai_questions के keyword से मिले, शब्द Supabase से आते हैं
+    global _archive_words_cache, _archive_words_time
+    _q = (question or "").lower()
+    if time.time() - _archive_words_time > 300:
+        try:
+            _rows = supabase.table("ai_questions").select("keywords") \
+                .eq("search_archive", True).eq("is_active", True).execute().data or []
+            _words = []
+            for _r in _rows:
+                for _w in str(_r.get("keywords") or "").split(","):
+                    _w = _w.strip().lower()
+                    if _w:
+                        _words.append(_w)
+            _archive_words_cache = tuple(_words)
+            _archive_words_time = time.time()
+            print(f"AI archive words: {_archive_words_cache}")
+        except Exception as e:
+            print(f"archive words fetch error {e}")
+    _allow_archive = any(w in _q for w in _archive_words_cache)
+    print(f"AI allow_archive={_allow_archive} question={question}")
+
+    if not ride and _allow_archive:
         res = supabase.table("rides_archive").select("*").eq("original_ride_id", ride_id).order("id", desc=True).limit(1).execute()
+
         if res.data:
             ride, source = res.data[0], "rides_archive"
     # 4b. archive में rider_phone से ताज़ा राइड
-    if not ride and rider_phone:
+    if not ride and _allow_archive and rider_phone:
         res = supabase.table("rides_archive").select("*").eq("rider_phone", rider_phone).order("id", desc=True).limit(1).execute()
         if res.data:
             ride, source = res.data[0], "rides_archive"
     # 4c. archive में user_id से ताज़ा राइड
-    if not ride and user_id:
+    if not ride and _allow_archive and user_id:
         res = supabase.table("rides_archive").select("*").eq("user_id", user_id).order("id", desc=True).limit(1).execute()
         if res.data:
             ride, source = res.data[0], "rides_archive"
