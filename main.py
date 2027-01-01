@@ -1083,9 +1083,20 @@ def ai_ride_data(ride_id: int, user_id: str = Query(None),
 
     # 4. न मिले तो rides_archive
     if not ride:
-        res = supabase.table("rides_archive").select("*").eq("original_ride_id", ride_id).limit(1).execute()
+        res = supabase.table("rides_archive").select("*").eq("original_ride_id", ride_id).order("id", desc=True).limit(1).execute()
         if res.data:
             ride, source = res.data[0], "rides_archive"
+    # 4b. archive में rider_phone से ताज़ा राइड
+    if not ride and rider_phone:
+        res = supabase.table("rides_archive").select("*").eq("rider_phone", rider_phone).order("id", desc=True).limit(1).execute()
+        if res.data:
+            ride, source = res.data[0], "rides_archive"
+    # 4c. archive में user_id से ताज़ा राइड
+    if not ride and user_id:
+        res = supabase.table("rides_archive").select("*").eq("user_id", user_id).order("id", desc=True).limit(1).execute()
+        if res.data:
+            ride, source = res.data[0], "rides_archive"
+
 
     print(
         f"AI ride-data ride_id={ride_id} phone={rider_phone} "
@@ -1114,6 +1125,9 @@ def ai_ride_data(ride_id: int, user_id: str = Query(None),
                 "driver_name": None, "driver_phone": None, "vehicle_number": None}
 
     ride = enrich_ride_with_driver(ride)
+    if source == "rides_archive":
+        ride["id"] = ride.get("original_ride_id") or ride_id
+        ride["archived"] = True
     ride["found"] = True
     ride["source"] = source
     return ride
