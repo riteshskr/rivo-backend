@@ -1152,6 +1152,27 @@ def ai_ride_data(ride_id: int, user_id: str = Query(None),
         ride["id"] = ride.get("original_ride_id") or ride_id
         ride["archived"] = True
     ride["found"] = True
+    ride["waiting_free_minutes"] = 0
+    ride["effective_free_waiting_minutes"] = int(ride.get("waiting_minutes") or 0)
+    # ✅ NEW: vehicles से free waiting लाकर AI के लिए ride में जोड़ो
+    # नाम के साथ country_code भी match करो, ताकि दूसरे देश की sedan न उठे
+    try:
+        _cc = str(ride.get("country_code") or "IN").strip()
+        v_res = supabase.table("vehicles").select(
+            "waiting_free_minutes,waiting_charge_per_minute"
+        ).ilike("name", str(ride.get("vehicle_type") or "")) \
+         .ilike("country_code", _cc).limit(1).execute()
+        print(f"AI waiting vehicle={ride.get('vehicle_type')} country={_cc} found={bool(v_res.data)}")
+        if v_res.data:
+            _free = int(v_res.data[0].get("waiting_free_minutes") or 0)
+            _selected = int(ride.get("waiting_minutes") or 0)
+            ride["waiting_free_minutes"] = _free
+            ride["effective_free_waiting_minutes"] = max(_free, _selected)
+            if not ride.get("waiting_charge_per_minute"):
+                ride["waiting_charge_per_minute"] = (
+                    v_res.data[0].get("waiting_charge_per_minute") or 0)
+    except Exception as e:
+        print(f"AI waiting fetch error {e}")
     ride["source"] = source
     return ride
 # ✅ NEW: keyword match na ho to Gemini, phir Groq se row id lo

@@ -986,9 +986,18 @@ def get_ride_offers(ride_id: int):
 @app.get("/rides/{ride_id}")
 def get_ride(ride_id: int):
     res = supabase.table("rides").select("*").eq("id", ride_id).execute()
-    if not res.data:
-        raise HTTPException(404, "Ride not found")
-    return enrich_ride_with_driver(res.data[0])
+    if res.data:
+        return enrich_ride_with_driver(res.data[0])
+    # rides में नहीं मिली तो archive में original_ride_id से देखो
+    res = supabase.table("rides_archive").select("*").eq("original_ride_id", ride_id).order("id", desc=True).limit(1).execute()
+    if res.data:
+        ride = dict(res.data[0])
+        ride["id"] = ride_id
+        ride["archived"] = True
+        if not ride.get("status"):
+            ride["status"] = "completed"
+        return enrich_ride_with_driver(ride)
+    raise HTTPException(404, "Ride not found")
 @app.get("/rides/{ride_id}/bill")
 def get_ride_bill(ride_id: int):
     res = supabase.table("rides").select("*").eq("id", ride_id).execute()
@@ -1009,9 +1018,10 @@ def get_ride_bill(ride_id: int):
     bill["ride_id"] = ride_id
     return {"success": True, "bill": bill}
 
-# ✅ NEW: AI के हर Ride सवाल के लिए — rides -> rides_archive -> Voice Message
 SUPPORT_VOICE_PHONE = os.getenv("SUPPORT_VOICE_PHONE", "")  # वह तय नंबर, Render में डालना है
 _voice_sent_cache = {}
+_archive_words_cache = ()
+_archive_words_time = 0
 
 def send_voice_message(to_phone: str, text: str):
     """तय नंबर पर Voice Call करके संदेश सुनाओ"""
@@ -1072,11 +1082,44 @@ def ai_ride_data(ride_id: int, user_id: str = Query(None),
         if res.data:
             ride, source = res.data[0], "rides_by_user"
 
-    # 4. न मिले तो rides_archive
-    if not ride:
-        res = supabase.table("rides_archive").select("*").eq("original_ride_id", ride_id).limit(1).execute()
+    # 4. archive में सिर्फ तभी जाओ जब सवाल search_archive=true वाले
+    #    ai_questions के keyword से मिले, शब्द Supabase से आते हैं
+    global _archive_words_cache, _archive_words_time
+    _q = (question or "").lower()
+    if time.time() - _archive_words_time > 300:
+        try:
+            _rows = supabase.table("ai_questions").select("keywords") \
+                .eq("search_archive", True).eq("is_active", True).execute().data or []
+            _words = []
+            for _r in _rows:
+                for _w in str(_r.get("keywords") or "").split(","):
+                    _w = _w.strip().lower()
+                    if _w:
+                        _words.append(_w)
+            _archive_words_cache = tuple(_words)
+            _archive_words_time = time.time()
+            print(f"AI archive words: {_archive_words_cache}")
+        except Exception as e:
+            print(f"archive words fetch error {e}")
+    _allow_archive = any(w in _q for w in _archive_words_cache)
+    print(f"AI allow_archive={_allow_archive} question={question}")
+
+    if not ride and _allow_archive:
+        res = supabase.table("rides_archive").select("*").eq("original_ride_id", ride_id).order("id", desc=True).limit(1).execute()
+
         if res.data:
             ride, source = res.data[0], "rides_archive"
+    # 4b. archive में rider_phone से ताज़ा राइड
+    if not ride and _allow_archive and rider_phone:
+        res = supabase.table("rides_archive").select("*").eq("rider_phone", rider_phone).order("id", desc=True).limit(1).execute()
+        if res.data:
+            ride, source = res.data[0], "rides_archive"
+    # 4c. archive में user_id से ताज़ा राइड
+    if not ride and _allow_archive and user_id:
+        res = supabase.table("rides_archive").select("*").eq("user_id", user_id).order("id", desc=True).limit(1).execute()
+        if res.data:
+            ride, source = res.data[0], "rides_archive"
+
 
     print(
         f"AI ride-data ride_id={ride_id} phone={rider_phone} "
@@ -1105,9 +1148,78 @@ def ai_ride_data(ride_id: int, user_id: str = Query(None),
                 "driver_name": None, "driver_phone": None, "vehicle_number": None}
 
     ride = enrich_ride_with_driver(ride)
+    if source == "rides_archive":
+        ride["id"] = ride.get("original_ride_id") or ride_id
+        ride["archived"] = True
     ride["found"] = True
     ride["source"] = source
     return ride
+# ✅ NEW: keyword match na ho to Gemini, phir Groq se row id lo
+AI_MATCH_PROMPT = """Rider ne taxi app me ye sawal bola hai: "{q}"
+Neeche sawalo ki list hai, har line me id aur uske keyword hain:
+{rows}
+Rider ka sawal inme se jis se sabse zyada milta hai, sirf uska id number likho.
+Kisi se na mile to sirf 0 likho. Aur kuch mat likho."""
+
+async def _ai_id_gemini(prompt: str):
+    key = os.getenv("GEMINI_API_KEY", "")
+    if not key:
+        print("AI gemini: key nahi mili")
+        return None
+    model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            headers={"x-goog-api-key": key},
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+        )
+    print("AI gemini", r.status_code, r.text[:200])
+    if r.status_code != 200:
+        return None
+    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+
+async def _ai_id_groq(prompt: str):
+    key = os.getenv("GROQ_API_KEY", "")
+    if not key:
+        print("AI groq: key nahi mili")
+        return None
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0,
+            },
+        )
+    print("AI groq", r.status_code, r.text[:200])
+    if r.status_code != 200:
+        return None
+    return r.json()["choices"][0]["message"]["content"]
+
+@app.post("/ai/match")
+async def ai_match(payload: dict):
+    q = str(payload.get("question", "")).strip()
+    rows = payload.get("rows", [])
+    if not q or not rows:
+        return {"id": 0}
+    valid_ids = {int(r["id"]) for r in rows}
+    lines = "\n".join(f"{r['id']}: {r['keywords']}" for r in rows)
+    prompt = AI_MATCH_PROMPT.format(q=q, rows=lines)
+    for fn in (_ai_id_gemini, _ai_id_groq):
+        try:
+            ans = await fn(prompt)
+        except Exception as e:
+            print("AI match error", e)
+            ans = None
+        if ans:
+            m = re.search(r"\d+", ans)
+            if m and int(m.group()) in valid_ids:
+                print(f"AI match q={q} id={m.group()}")
+                return {"id": int(m.group())}
+    print(f"AI match q={q} id=0")
+    return {"id": 0}
 @app.put("/rides/{ride_id}/accept-offer")
 async def rider_accept_offer(ride_id: int, payload: AcceptOfferRequest):
     d_res = supabase.table("drivers").select("id,name,phone,vehicle_number,vehicle_type,fcm_token,photo_url,stringee_user_id").or_(f"id.eq.{payload.driver_id},driver_id.eq.{payload.driver_id}").limit(1).execute()
@@ -1863,7 +1975,7 @@ async def get_directions_secure(origin: str = Query(...), dest: str = Query(...)
         o_lat, o_lng = origin.split(',')
         d_lat, d_lng = dest.split(',')
         # OSRM को lng,lat चाहिए होता है, lat,lng नहीं
-        osrm_url = f"http://router.project-osrm.org/route/v1/driving/{o_lng.strip()},{o_lat.strip()};{d_lng.strip()},{d_lat.strip()}?overview=full&geometries=polyline"
+        osrm_url = f"https://router.project-osrm.org/route/v1/driving/{o_lng.strip()},{o_lat.strip()};{d_lng.strip()},{d_lat.strip()}?overview=full&geometries=polyline"
         async with httpx.AsyncClient(timeout=10, http2=False) as client:
             r = await client.get(osrm_url)
             data = r.json()
