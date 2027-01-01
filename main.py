@@ -986,9 +986,18 @@ def get_ride_offers(ride_id: int):
 @app.get("/rides/{ride_id}")
 def get_ride(ride_id: int):
     res = supabase.table("rides").select("*").eq("id", ride_id).execute()
-    if not res.data:
-        raise HTTPException(404, "Ride not found")
-    return enrich_ride_with_driver(res.data[0])
+    if res.data:
+        return enrich_ride_with_driver(res.data[0])
+    # rides में नहीं मिली तो archive में original_ride_id से देखो
+    res = supabase.table("rides_archive").select("*").eq("original_ride_id", ride_id).order("id", desc=True).limit(1).execute()
+    if res.data:
+        ride = dict(res.data[0])
+        ride["id"] = ride_id
+        ride["archived"] = True
+        if not ride.get("status"):
+            ride["status"] = "completed"
+        return enrich_ride_with_driver(ride)
+    raise HTTPException(404, "Ride not found")
 @app.get("/rides/{ride_id}/bill")
 def get_ride_bill(ride_id: int):
     res = supabase.table("rides").select("*").eq("id", ride_id).execute()
